@@ -29,6 +29,20 @@ static DB_MIGRATOR: Migrator = sqlx::migrate!();
 // Historical special-case for the MCP schema reconciliation fallback.
 // Keep this pinned to migration version 7 even as newer migrations land.
 const MCP_SCHEMA_RECONCILIATION_MIGRATION_VERSION: i64 = 7;
+const OAUTH_CLIENT_METADATA_MIGRATION_VERSION: i64 = 44;
+// The released SQL differs only in LF/CRLF line endings. Do not accept other revisions.
+const OAUTH_CLIENT_METADATA_MIGRATION_CHECKSUMS: [[u8; 48]; 2] = [
+    [
+        0x81, 0x5e, 0xcc, 0xd0, 0x73, 0x59, 0xac, 0xf3, 0x15, 0xe4, 0xd6, 0xac, 0x42, 0xc4, 0x8c, 0x2a, 0x5c, 0x98,
+        0x09, 0xca, 0xd0, 0x06, 0xf6, 0xf9, 0x38, 0x39, 0x27, 0x14, 0xd4, 0xfd, 0xa9, 0x9f, 0x02, 0x2d, 0xb0, 0xdb,
+        0x34, 0xef, 0x51, 0xf2, 0x28, 0x1e, 0x47, 0x03, 0x5d, 0xb2, 0xf3, 0x57,
+    ],
+    [
+        0x20, 0xb6, 0xe4, 0xe6, 0x64, 0x07, 0x7c, 0xc7, 0x37, 0x54, 0x14, 0xb8, 0xd3, 0x76, 0x04, 0x95, 0x44, 0xe7,
+        0x8e, 0xff, 0x97, 0x6d, 0x17, 0x5e, 0x0e, 0x88, 0x6d, 0x90, 0x91, 0xd5, 0x23, 0x34, 0x6e, 0x5b, 0xe8, 0x10,
+        0x6a, 0xf4, 0x1a, 0x21, 0x66, 0x0e, 0x5e, 0x87, 0xed, 0xcb, 0x9e, 0x22,
+    ],
+];
 const RECOVERABLE_DATABASE_CORRUPTION_STAGE: &str = "database.recoverable_corruption";
 /// Stage reported when the database was created by a NEWER app version than
 /// this binary: `_sqlx_migrations` contains a version the embedded migrator
@@ -462,6 +476,21 @@ async fn run_migrations_with_retry(conn: &mut sqlx::SqliteConnection) -> Result<
                 )))
             }
         }
+        Err(sqlx::migrate::MigrateError::VersionMismatch(version))
+            if version == OAUTH_CLIENT_METADATA_MIGRATION_VERSION =>
+        {
+            if align_oauth_client_metadata_migration_checksum(conn).await? {
+                warn!(
+                    migration_version = version,
+                    "Aligned known OAuth metadata migration line-ending checksum; retrying"
+                );
+                DB_MIGRATOR.run(&mut *conn).await.map_err(DbError::Migration)
+            } else {
+                Err(DbError::Migration(sqlx::migrate::MigrateError::VersionMismatch(
+                    version,
+                )))
+            }
+        }
         Err(e) => Err(DbError::Migration(e)),
     }
 }
@@ -670,6 +699,59 @@ async fn align_reconciled_mcp_migration_checksum(conn: &mut sqlx::SqliteConnecti
         .map_err(DbError::Query)?;
 
     Ok(updated.rows_affected() > 0)
+}
+
+async fn align_oauth_client_metadata_migration_checksum(conn: &mut sqlx::SqliteConnection) -> Result<bool, DbError> {
+    let Some(migration) = DB_MIGRATOR
+        .iter()
+        .find(|migration| migration.version == OAUTH_CLIENT_METADATA_MIGRATION_VERSION)
+    else {
+        return Ok(false);
+    };
+    if !OAUTH_CLIENT_METADATA_MIGRATION_CHECKSUMS
+        .iter()
+        .any(|checksum| checksum.as_slice() == migration.checksum.as_ref())
+    {
+        return Ok(false);
+    }
+
+    let stored_checksum: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = ? AND success = 1")
+            .bind(OAUTH_CLIENT_METADATA_MIGRATION_VERSION)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(DbError::Query)?;
+    let Some(stored_checksum) = stored_checksum else {
+        return Ok(false);
+    };
+    if !OAUTH_CLIENT_METADATA_MIGRATION_CHECKSUMS
+        .iter()
+        .any(|checksum| checksum.as_slice() == stored_checksum.as_slice())
+    {
+        return Ok(false);
+    }
+
+    let schema_matches: bool = sqlx::query_scalar(
+        "SELECT COUNT(*) = 1 FROM pragma_table_info('oauth_tokens') \
+         WHERE name = 'client_metadata' AND upper(type) = 'TEXT' \
+         AND \"notnull\" = 0 AND dflt_value IS NULL AND pk = 0",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(DbError::Query)?;
+    if !schema_matches {
+        return Ok(false);
+    }
+
+    let updated =
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND success = 1 AND checksum = ?")
+            .bind(&*migration.checksum)
+            .bind(OAUTH_CLIENT_METADATA_MIGRATION_VERSION)
+            .bind(stored_checksum)
+            .execute(&mut *conn)
+            .await
+            .map_err(DbError::Query)?;
+    Ok(updated.rows_affected() == 1)
 }
 
 /// Ensure the system default user exists.

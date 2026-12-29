@@ -11,7 +11,7 @@ use aionui_db::{
     DbError, IOAuthTokenRepository, SqliteOAuthTokenRepository, UpsertOAuthTokenParams, init_database,
     init_database_memory,
 };
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migration, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 const USER_ID: &str = "system_default_user";
@@ -384,5 +384,186 @@ async fn legacy_tokens_upgrade_and_client_metadata_survives_restarts() {
         assert_eq!(restored.client_metadata.as_deref(), Some(CLIENT_METADATA));
         assert_eq!(restored.created_at, 7);
         db.close().await;
+    }
+}
+
+async fn oauth_migration_fixture(path: &Path, migration_sql: &str) -> sqlx::SqlitePool {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(path).create_if_missing(true))
+        .await
+        .unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let full = Migrator::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+        .await
+        .unwrap();
+    let mut migrations: Vec<_> = full.iter().cloned().collect();
+    let migration = migrations.iter_mut().find(|migration| migration.version == 44).unwrap();
+    *migration = Migration::new(
+        migration.version,
+        migration.description.clone(),
+        migration.migration_type,
+        Cow::Owned(migration_sql.to_owned()),
+        migration.no_tx,
+    );
+    Migrator {
+        migrations: Cow::Owned(migrations),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+    .run(&pool)
+    .await
+    .unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON; PRAGMA legacy_alter_table = OFF")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, user_type, username, password_hash, status, session_generation, created_at, updated_at) \
+         VALUES (?, 'local', 'migration-user', 'hash', 'active', 0, 1, 1)",
+    )
+    .bind(USER_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+    SqliteOAuthTokenRepository::new(pool.clone())
+        .upsert(sample_params())
+        .await
+        .unwrap();
+    pool
+}
+
+#[tokio::test]
+async fn oauth_metadata_migration_accepts_released_line_endings_without_losing_tokens() {
+    let sql = include_str!("../migrations/044_oauth_client_metadata.sql").replace("\r\n", "\n");
+    let embedded = sqlx::migrate!();
+    let expected_checksum = &embedded
+        .iter()
+        .find(|migration| migration.version == 44)
+        .unwrap()
+        .checksum;
+
+    for migration_sql in [sql.clone(), sql.replace('\n', "\r\n")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth-line-endings.db");
+        let pool = oauth_migration_fixture(&path, &migration_sql).await;
+        let saved = SqliteOAuthTokenRepository::new(pool.clone())
+            .get_by_url(USER_ID, "https://mcp.example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        pool.close().await;
+
+        for _ in 0..2 {
+            let db = init_database(&path).await.unwrap();
+            let restored = SqliteOAuthTokenRepository::new(db.pool().clone())
+                .get_by_url(USER_ID, "https://mcp.example.com")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.access_token, saved.access_token);
+            assert_eq!(restored.refresh_token, saved.refresh_token);
+            assert_eq!(restored.client_metadata, saved.client_metadata);
+            assert_eq!(restored.expires_at, saved.expires_at);
+            assert_eq!(restored.created_at, saved.created_at);
+            assert_eq!(restored.updated_at, saved.updated_at);
+            let checksum: Vec<u8> =
+                sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 44 AND success = 1")
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(checksum.as_slice(), expected_checksum.as_ref());
+            let migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 44")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            assert_eq!(migration_count, 1);
+            db.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_metadata_migration_rejects_unknown_revisions_and_incompatible_schema() {
+    let sql = include_str!("../migrations/044_oauth_client_metadata.sql").replace("\r\n", "\n");
+    let embedded = sqlx::migrate!();
+    let migration = embedded.iter().find(|migration| migration.version == 44).unwrap();
+    let alternate_sql = if migration.sql.contains("\r\n") {
+        sql.clone()
+    } else {
+        sql.replace('\n', "\r\n")
+    };
+
+    for (name, migration_sql, schema_change) in [
+        (
+            "unknown revision",
+            format!("{alternate_sql}-- unrecognized revision\n"),
+            "",
+        ),
+        (
+            "missing column",
+            alternate_sql.clone(),
+            "ALTER TABLE oauth_tokens RENAME COLUMN client_metadata TO original_client_metadata",
+        ),
+        (
+            "wrong column type",
+            alternate_sql.clone(),
+            "ALTER TABLE oauth_tokens RENAME COLUMN client_metadata TO original_client_metadata; \
+             ALTER TABLE oauth_tokens ADD COLUMN client_metadata INTEGER",
+        ),
+        (
+            "required column",
+            alternate_sql.clone(),
+            "ALTER TABLE oauth_tokens RENAME COLUMN client_metadata TO original_client_metadata; \
+             ALTER TABLE oauth_tokens ADD COLUMN client_metadata TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "unexpected default",
+            alternate_sql.clone(),
+            "ALTER TABLE oauth_tokens RENAME COLUMN client_metadata TO original_client_metadata; \
+             ALTER TABLE oauth_tokens ADD COLUMN client_metadata TEXT DEFAULT 'unexpected'",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth-invalid-migration.db");
+        let pool = oauth_migration_fixture(&path, &migration_sql).await;
+        if !schema_change.is_empty() {
+            sqlx::query(schema_change).execute(&pool).await.unwrap();
+        }
+        let before_checksum: Vec<u8> = sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 44")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let error = init_database(&path).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DbError::Migration(sqlx::migrate::MigrateError::VersionMismatch(44))
+            ),
+            "{name}: {error}"
+        );
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        let after_checksum: Vec<u8> = sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 44")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(after_checksum, before_checksum, "{name}");
+        let access_token: String = sqlx::query_scalar("SELECT access_token FROM oauth_tokens WHERE user_id = ?")
+            .bind(USER_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(access_token, sample_params().access_token, "{name}");
+        pool.close().await;
     }
 }
