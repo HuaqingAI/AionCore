@@ -628,8 +628,9 @@ enum HandshakeMode<'a> {
 /// (keyed by name), the shape codex's config loader expects (verified live +
 /// against `codex mcp add` TOML output). DISTINCT from the ACP wire: codex stdio
 /// `env` is a MAP `{KEY:VAL}` (not an array of `{name,value}`), and an HTTP server
-/// carries `{url, bearer_token_env_var}` (codex resolves the token from the env
-/// var; there is no inline-headers field). Pure `serde_json`, no codex SDK.
+/// carries `{url, http_headers}`. Verified: openai/codex rust-v0.139.0,
+/// `codex-rs/core/config.schema.json`, `RawMcpServerConfig.http_headers`.
+/// Pure `serde_json`, no codex SDK.
 fn build_codex_mcp_servers(servers: &[crate::backend::McpServerSpec]) -> Value {
     use crate::backend::McpTransport;
     let mut map = serde_json::Map::new();
@@ -639,11 +640,13 @@ fn build_codex_mcp_servers(servers: &[crate::backend::McpServerSpec]) -> Value {
                 let env_map: serde_json::Map<String, Value> = env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
                 json!({ "command": command, "args": args, "env": Value::Object(env_map) })
             }
-            // codex streamable-http MCP: url + (optional) bearer token env var. The
-            // neutral spec carries headers; codex takes a bearer_token_env_var, so we
-            // pass the url and let codex's own auth/oauth path handle credentials
-            // (inline arbitrary headers are not a codex config field).
-            McpTransport::Http { url, .. } => json!({ "url": url }),
+            McpTransport::Http { url, headers } => {
+                let mut config = json!({ "url": url });
+                if !headers.is_empty() {
+                    config["http_headers"] = json!(headers.iter().cloned().collect::<HashMap<_, _>>());
+                }
+                config
+            }
             McpTransport::Sse { .. } => {
                 tracing::warn!(
                     backend = "codex",
@@ -8044,7 +8047,10 @@ mod tests {
                         name: "remote".into(),
                         transport: McpTransport::Http {
                             url: "https://mcp.example/api".into(),
-                            headers: vec![],
+                            headers: vec![
+                                ("Authorization".into(), "Bearer session-oauth-token".into()),
+                                ("X-Custom".into(), "preserved".into()),
+                            ],
                         },
                     },
                     McpServerSpec {
@@ -8068,6 +8074,11 @@ mod tests {
         // codex env is a MAP {KEY:VAL}, NOT acp's array of {name,value}.
         assert_eq!(mcp["fs"]["env"]["TOKEN"], "x");
         assert_eq!(mcp["remote"]["url"], "https://mcp.example/api");
+        assert_eq!(
+            mcp["remote"]["http_headers"]["Authorization"],
+            "Bearer session-oauth-token"
+        );
+        assert_eq!(mcp["remote"]["http_headers"]["X-Custom"], "preserved");
         assert!(
             mcp.get("unsupported-sse").is_none(),
             "Codex does not declare an SSE MCP transport; the adapter must filter it instead of serializing it as HTTP"

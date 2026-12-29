@@ -21,6 +21,48 @@ use aionui_realtime::EventBroadcaster;
 use aionui_runtime::ensure_runtime_command;
 use tracing::{info, warn};
 
+/// Host-owned credential lookup, keeping OAuth lifecycle outside agent construction.
+#[async_trait::async_trait]
+pub trait IMcpAccessTokenProvider: Send + Sync {
+    async fn get_token(&self, user_id: &str, server_url: &str) -> Result<Option<String>, String>;
+}
+
+pub(crate) async fn oauth_authorization_header(
+    provider: Option<&dyn IMcpAccessTokenProvider>,
+    user_id: &str,
+    server_url: &str,
+) -> Option<String> {
+    match provider?.get_token(user_id, server_url).await {
+        Ok(token) => token.map(|token| format!("Bearer {token}")),
+        Err(_) => {
+            warn!("MCP OAuth credentials unavailable while preparing the session");
+            None
+        }
+    }
+}
+
+/// Add current credentials to ephemeral session transports, including inline snapshots.
+pub(crate) async fn inject_session_oauth_headers(
+    provider: Option<&dyn IMcpAccessTokenProvider>,
+    user_id: &str,
+    servers: &mut [SessionMcpServer],
+) {
+    for server in servers {
+        let (url, headers) = match &mut server.transport {
+            SessionMcpTransport::Http { url, headers }
+            | SessionMcpTransport::StreamableHttp { url, headers }
+            | SessionMcpTransport::Sse { url, headers } => (url, headers),
+            SessionMcpTransport::Stdio { .. } => continue,
+        };
+        if headers.keys().any(|name| name.eq_ignore_ascii_case("authorization")) {
+            continue;
+        }
+        if let Some(authorization) = oauth_authorization_header(provider, user_id, url).await {
+            headers.insert("Authorization".to_string(), authorization);
+        }
+    }
+}
+
 /// Resolve a conversation's user-configured MCP servers into neutral
 /// [`SessionMcpServer`]s. `selected_ids = Some` → that frozen snapshot defines the
 /// session (injected regardless of the row's global `enabled` flag); `None` → all
@@ -324,5 +366,95 @@ mod tests {
         let servers = resolve_session_mcp_servers(&repo, TEST_USER_ID, None, "conv-1", test_broadcaster()).await;
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].name, "docs");
+    }
+
+    struct UserTokens {
+        calls: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IMcpAccessTokenProvider for UserTokens {
+        async fn get_token(&self, user_id: &str, server_url: &str) -> Result<Option<String>, String> {
+            self.calls.lock().unwrap().push((user_id.into(), server_url.into()));
+            Ok((user_id == TEST_USER_ID).then(|| "current-user-token".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn session_oauth_credentials_cover_database_and_inline_transports_without_mutating_snapshots() {
+        use std::collections::HashMap;
+
+        let provider = UserTokens {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let database_server = row_to_session_mcp_server(&make_row("database", true)).await.unwrap();
+        let originals = vec![
+            database_server,
+            SessionMcpServer {
+                id: "inline-http".into(),
+                name: "inline-http".into(),
+                transport: SessionMcpTransport::Http {
+                    url: "https://inline.example.com/mcp".into(),
+                    headers: HashMap::new(),
+                },
+            },
+            SessionMcpServer {
+                id: "inline-sse".into(),
+                name: "inline-sse".into(),
+                transport: SessionMcpTransport::Sse {
+                    url: "https://events.example.com/sse".into(),
+                    headers: HashMap::new(),
+                },
+            },
+            SessionMcpServer {
+                id: "explicit".into(),
+                name: "explicit".into(),
+                transport: SessionMcpTransport::StreamableHttp {
+                    url: "https://explicit.example.com/mcp".into(),
+                    headers: HashMap::from([("aUtHoRiZaTiOn".into(), "Apikey explicit".into())]),
+                },
+            },
+            SessionMcpServer {
+                id: "stdio".into(),
+                name: "stdio".into(),
+                transport: SessionMcpTransport::Stdio {
+                    command: "mcp-command".into(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                },
+            },
+        ];
+        let snapshot = serde_json::to_value(&originals).unwrap();
+
+        for (user_id, expected) in [(TEST_USER_ID, Some("Bearer current-user-token")), ("other-user", None)] {
+            provider.calls.lock().unwrap().clear();
+            let mut session = originals.clone();
+            inject_session_oauth_headers(Some(&provider), user_id, &mut session).await;
+            for server in &session[..3] {
+                let headers = match &server.transport {
+                    SessionMcpTransport::Http { headers, .. }
+                    | SessionMcpTransport::StreamableHttp { headers, .. }
+                    | SessionMcpTransport::Sse { headers, .. } => headers,
+                    _ => panic!("expected URL transport"),
+                };
+                assert_eq!(headers.get("Authorization").map(String::as_str), expected);
+            }
+            match &session[3].transport {
+                SessionMcpTransport::StreamableHttp { headers, .. } => {
+                    assert_eq!(headers.len(), 1);
+                    assert_eq!(headers["aUtHoRiZaTiOn"], "Apikey explicit");
+                }
+                _ => panic!("expected explicit HTTP transport"),
+            }
+            assert_eq!(serde_json::to_value(&session[4]).unwrap(), snapshot[4]);
+            let calls = provider.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert!(calls.iter().all(|(owner, _)| owner == user_id));
+        }
+
+        let mut without_provider = originals.clone();
+        inject_session_oauth_headers(None, TEST_USER_ID, &mut without_provider).await;
+        assert_eq!(serde_json::to_value(&without_provider).unwrap(), snapshot);
+        assert_eq!(serde_json::to_value(&originals).unwrap(), snapshot);
     }
 }

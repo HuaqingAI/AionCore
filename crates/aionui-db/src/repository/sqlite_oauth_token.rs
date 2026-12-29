@@ -33,13 +33,14 @@ impl IOAuthTokenRepository for SqliteOAuthTokenRepository {
 
         sqlx::query(
             "INSERT INTO oauth_tokens \
-                (user_id, server_url, access_token, refresh_token, token_type, \
+                (user_id, server_url, access_token, refresh_token, token_type, client_metadata, \
                  expires_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(user_id, server_url) DO UPDATE SET \
                 access_token = excluded.access_token, \
                 refresh_token = excluded.refresh_token, \
                 token_type = excluded.token_type, \
+                client_metadata = excluded.client_metadata, \
                 expires_at = excluded.expires_at, \
                 updated_at = excluded.updated_at",
         )
@@ -48,6 +49,7 @@ impl IOAuthTokenRepository for SqliteOAuthTokenRepository {
         .bind(params.access_token)
         .bind(params.refresh_token)
         .bind(params.token_type)
+        .bind(params.client_metadata)
         .bind(params.expires_at)
         .bind(now)
         .bind(now)
@@ -118,6 +120,7 @@ mod tests {
             access_token: "enc_access_token_123",
             refresh_token: Some("enc_refresh_token_456"),
             token_type: "bearer",
+            client_metadata: None,
             expires_at: Some(1700000000000),
         }
     }
@@ -154,6 +157,7 @@ mod tests {
                 access_token: "new_access_token",
                 refresh_token: None,
                 token_type: "bearer",
+                client_metadata: None,
                 expires_at: Some(1800000000000),
             })
             .await
@@ -218,6 +222,7 @@ mod tests {
             access_token: "token2",
             refresh_token: None,
             token_type: "bearer",
+            client_metadata: None,
             expires_at: None,
         })
         .await

@@ -17,6 +17,9 @@ pub struct OAuthTokenRow {
     pub refresh_token: Option<String>,
     /// Token type, typically "bearer".
     pub token_type: String,
+    /// Public OAuth client context needed to refresh tokens after a restart.
+    #[serde(default)]
+    pub client_metadata: Option<String>,
     /// Token expiration timestamp (milliseconds).
     pub expires_at: Option<TimestampMs>,
     pub created_at: TimestampMs,

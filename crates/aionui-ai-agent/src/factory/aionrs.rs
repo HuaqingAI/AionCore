@@ -114,6 +114,23 @@ pub(super) async fn build(
     )
     .await;
 
+    for server in extra_mcp_servers.values_mut() {
+        if !matches!(server.transport, TransportType::StreamableHttp | TransportType::Sse) {
+            continue;
+        }
+        let Some(url) = server.url.as_deref() else { continue };
+        let headers = server.headers.get_or_insert_with(HashMap::new);
+        if headers.keys().any(|name| name.eq_ignore_ascii_case("authorization")) {
+            continue;
+        }
+        if let Some(authorization) =
+            crate::mcp_resolve::oauth_authorization_header(deps.mcp_access_token_provider.as_deref(), &ctx.user_id, url)
+                .await
+        {
+            headers.insert("Authorization".to_string(), authorization);
+        }
+    }
+
     if !extra_mcp_servers.is_empty() {
         info!(
             conversation_id = %ctx.conversation_id,

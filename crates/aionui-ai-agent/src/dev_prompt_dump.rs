@@ -79,7 +79,7 @@ pub(crate) fn dump_agent_final_input(dump_dir: &Path, dump: AgentFinalInputDump<
     );
     let path = dump_dir.join(file_name);
 
-    let body = serde_json::to_vec_pretty(&serde_json::json!({
+    let mut body = serde_json::json!({
         "kind": dump.kind,
         "backend": dump.backend,
         "conversation_id": dump.conversation_id,
@@ -89,9 +89,43 @@ pub(crate) fn dump_agent_final_input(dump_dir: &Path, dump: AgentFinalInputDump<
         "created_at_ms": created_at_ms,
         "input": dump.input,
         "resolved_context": dump.resolved_context,
-    }))?;
+    });
+    redact_mcp_authorization(&mut body, false);
+    let body = serde_json::to_vec_pretty(&body)?;
     fs::write(&path, body)?;
     Ok(path)
+}
+
+fn redact_mcp_authorization(value: &mut Value, within_mcp: bool) {
+    match value {
+        Value::Object(object) => {
+            if within_mcp
+                && object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("authorization"))
+                && let Some(value) = object.get_mut("value")
+            {
+                *value = Value::String("[REDACTED]".to_string());
+            }
+            for (key, value) in object {
+                if within_mcp && key.eq_ignore_ascii_case("authorization") {
+                    *value = Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_mcp_authorization(
+                        value,
+                        within_mcp || matches!(key.as_str(), "mcp_servers" | "mcpServers"),
+                    );
+                }
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_mcp_authorization(value, within_mcp);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn current_time_ms() -> u128 {
@@ -162,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn dump_agent_final_input_writes_json_with_raw_values() {
+    fn dump_agent_final_input_preserves_prompt_values_and_redacts_mcp_authorization() {
         let temp = tempfile::tempdir().unwrap();
 
         let path = dump_agent_final_input(
@@ -175,12 +209,17 @@ mod tests {
                 msg_id: Some("msg-1"),
                 turn_id: Some("turn-1"),
                 input: serde_json::json!({
-                    "content": "[Assistant Rules]\nraw secret\n[/Assistant Rules]\n\nhello"
+                    "content": "[Assistant Rules]\nraw secret\n[/Assistant Rules]\n\nhello",
+                    "mcpServers": [{"headers": {"aUtHoRiZaTiOn": "Bearer map-token", "X-Custom": "keep"}}]
                 }),
                 resolved_context: serde_json::json!({
                     "mcp_servers": [{
                         "name": "raw-mcp",
-                        "env": { "TOKEN": "raw-token-value" }
+                        "env": { "TOKEN": "raw-token-value" },
+                        "transport": {"headers": [
+                            {"name": "Authorization", "value": "Bearer list-token"},
+                            {"name": "X-Custom", "value": "keep"}
+                        ]}
                     }]
                 }),
             },
@@ -192,7 +231,10 @@ mod tests {
         assert!(file_name.contains("conversation_123"));
         assert!(file_name.contains("msg-1"));
 
-        let dump: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(!contents.contains("map-token"));
+        assert!(!contents.contains("list-token"));
+        let dump: serde_json::Value = serde_json::from_str(&contents).unwrap();
         assert_eq!(dump["kind"], "acp-final-input");
         assert_eq!(dump["backend"], "acp");
         assert_eq!(dump["conversation_id"], "conversation/123");
@@ -206,6 +248,16 @@ mod tests {
         assert_eq!(
             dump["resolved_context"]["mcp_servers"][0]["env"]["TOKEN"],
             "raw-token-value"
+        );
+        assert_eq!(dump["input"]["mcpServers"][0]["headers"]["aUtHoRiZaTiOn"], "[REDACTED]");
+        assert_eq!(dump["input"]["mcpServers"][0]["headers"]["X-Custom"], "keep");
+        assert_eq!(
+            dump["resolved_context"]["mcp_servers"][0]["transport"]["headers"][0]["value"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            dump["resolved_context"]["mcp_servers"][0]["transport"]["headers"][1]["value"],
+            "keep"
         );
     }
 

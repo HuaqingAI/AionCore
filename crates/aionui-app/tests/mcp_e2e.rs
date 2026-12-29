@@ -236,3 +236,59 @@ async fn invalid_token_rejected() {
     let json = body_json(resp).await;
     assert_eq!(json["code"], "UNAUTHORIZED");
 }
+
+#[tokio::test]
+async fn oauth_login_failure_is_diagnostic_without_exposing_supplied_credentials() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    let request = json_with_token(
+        "POST",
+        "/api/mcp/oauth/login",
+        json!({"server_url":"https://username:private-value@example.com/mcp"}),
+        &token,
+        &csrf,
+    );
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "MCP_OAUTH_FAILED");
+    assert_eq!(
+        body["error"],
+        "OAuth URLs require HTTPS or loopback HTTP without credentials or fragments"
+    );
+    assert!(!body.to_string().contains("private-value"));
+}
+
+#[tokio::test]
+async fn oauth_management_requires_authentication_and_csrf_before_starting_a_flow() {
+    let (mut app, services) = build_app().await;
+    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
+    for path in [
+        "/api/mcp/oauth/login",
+        "/api/mcp/oauth/logout",
+        "/api/mcp/oauth/check-status",
+    ] {
+        let mut no_auth = json_with_token(
+            "POST",
+            path,
+            json!({"server_url":"https://example.com/mcp"}),
+            &token,
+            &csrf,
+        );
+        no_auth.headers_mut().remove("authorization");
+        let response = app.clone().oneshot(no_auth).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_json(response).await["code"], "UNAUTHORIZED");
+        let mut no_csrf = json_with_token(
+            "POST",
+            path,
+            json!({"server_url":"https://example.com/mcp"}),
+            &token,
+            &csrf,
+        );
+        no_csrf.headers_mut().remove("x-csrf-token");
+        let response = app.clone().oneshot(no_csrf).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_json(response).await["code"], "CSRF_INVALID");
+    }
+}

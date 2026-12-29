@@ -30,6 +30,8 @@ use tokio::sync::Notify;
 
 pub struct AppServices {
     pub database: Database,
+    /// Shared by management routes and agent startup so refreshes use the same grant lock.
+    pub mcp_oauth_service: aionui_mcp::McpOAuthService,
     pub jwt_service: Arc<JwtService>,
     pub user_repo: Arc<dyn IUserRepository>,
     pub cookie_config: Arc<CookieConfig>,
@@ -87,6 +89,18 @@ pub struct AppServices {
     runtime_base_url: String,
     /// Shared with the Antigravity hook endpoint so it can authenticate callbacks.
     pub(crate) antigravity_hook_tokens: Arc<aionui_ai_agent::antigravity_hook::HookTokenRegistry>,
+}
+
+struct McpOAuthTokenProvider(aionui_mcp::McpOAuthService);
+
+#[async_trait::async_trait]
+impl aionui_ai_agent::mcp_resolve::IMcpAccessTokenProvider for McpOAuthTokenProvider {
+    async fn get_token(&self, user_id: &str, server_url: &str) -> Result<Option<String>, String> {
+        self.0
+            .get_token(user_id, server_url)
+            .await
+            .map_err(|_| "MCP OAuth credentials are unavailable".to_string())
+    }
 }
 
 /// ELECTRON-3T0 decision: must startup be refused because a fresh signing
@@ -256,6 +270,11 @@ impl AppServices {
         // so the agent gets the operator's tools (ELECTRON-1JG fix).
         let mcp_server_repo: Arc<dyn IMcpServerRepository> =
             Arc::new(SqliteMcpServerRepository::new(database.pool().clone()));
+        let mcp_oauth_service = aionui_mcp::McpOAuthService::new(
+            Arc::new(aionui_db::SqliteOAuthTokenRepository::new(database.pool().clone())),
+            reqwest::Client::new(),
+        )
+        .with_encryption_key(encryption_key);
 
         let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> =
             Arc::new(SqliteAgentMetadataRepository::new(database.pool().clone()));
@@ -369,6 +388,7 @@ impl AppServices {
             broadcaster: event_bus.clone(),
             backend_binary_path: backend_binary_path.clone(),
             mcp_server_repo: Some(mcp_server_repo),
+            mcp_access_token_provider: Some(Arc::new(McpOAuthTokenProvider(mcp_oauth_service.clone()))),
             session_spawner,
             // agy cannot prompt for tool permission in headless mode, so AionUi
             // registers itself as its PreToolUse hook; the hook process calls
@@ -426,6 +446,7 @@ impl AppServices {
 
         Ok(Self {
             database,
+            mcp_oauth_service,
             jwt_service: Arc::new(JwtService::new(secret.clone())),
             antigravity_hook_tokens,
             user_repo,

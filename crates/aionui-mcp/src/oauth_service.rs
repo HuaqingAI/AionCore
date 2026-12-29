@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,961 +6,941 @@ use aionui_common::{TimestampMs, now_ms};
 use aionui_db::{IOAuthTokenRepository, UpsertOAuthTokenParams};
 use oauth2::basic::BasicClient;
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken,
-    TokenResponse, TokenUrl,
+    AuthType, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken,
+    Scope, TokenResponse, TokenUrl,
 };
-use serde::Deserialize;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 use crate::error::McpError;
+use crate::oauth_discovery::{discover, validate_oauth_url};
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/// Default timeout for the OAuth callback server waiting for the redirect.
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Default OAuth client ID for MCP servers (public client, no secret).
-const DEFAULT_CLIENT_ID: &str = "aionui";
-
-/// Token expiry safety margin (refresh 5 minutes before expiration).
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const EXPIRY_MARGIN_MS: i64 = 5 * 60 * 1000;
+const MAX_CALLBACK_BYTES: usize = 8192;
+type OAuthGrantLocks = dashmap::DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
-// ---------------------------------------------------------------------------
-// Discovery response
-// ---------------------------------------------------------------------------
-
-/// OAuth Authorization Server Metadata (RFC 8414) — subset of fields we need.
-#[derive(Debug, Deserialize)]
-struct OAuthServerMetadata {
-    authorization_endpoint: String,
+/// Public client information bound to the token grant, retained across restarts.
+/// No registration access token or client secret is stored here.
+#[derive(Clone, Serialize, Deserialize)]
+struct OAuthClientMetadata {
+    client_id: String,
     token_endpoint: String,
+    resource: String,
 }
 
-// ---------------------------------------------------------------------------
-// Pending login state
-// ---------------------------------------------------------------------------
-
-/// State held while waiting for the OAuth callback redirect.
-///
-/// Stores endpoint URLs rather than the typed `BasicClient` to avoid
-/// complex generic type parameters from the `oauth2` crate.
 struct PendingLogin {
-    csrf_token: CsrfToken,
+    user_id: String,
+    server_url: String,
+    state: CsrfToken,
     pkce_verifier: PkceCodeVerifier,
-    auth_url: String,
-    token_url: String,
-    redirect_url: String,
+    redirect_url: Url,
+    issuer: String,
+    require_issuer: bool,
+    client: OAuthClientMetadata,
 }
 
-// ---------------------------------------------------------------------------
-// McpOAuthService
-// ---------------------------------------------------------------------------
+struct PreparedLogin {
+    authorize_url: Url,
+    listener: TcpListener,
+    pending: PendingLogin,
+}
 
-/// Service for MCP server OAuth 2.0 PKCE authentication.
-///
-/// Manages the full lifecycle: discovery → authorize → callback → token
-/// exchange → storage → refresh → logout.
+#[derive(Deserialize)]
+struct ClientRegistration {
+    client_id: String,
+    token_endpoint_auth_method: Option<String>,
+    redirect_uris: Option<Vec<String>>,
+}
+
+/// MCP OAuth authorization-code flow with S256 PKCE and public client registration.
 #[derive(Clone)]
 pub struct McpOAuthService {
     token_repo: Arc<dyn IOAuthTokenRepository>,
-    http_client: reqwest::Client,
-    /// Mutex protecting pending login state by (user_id, oauth_state).
-    pending: Arc<Mutex<HashMap<(String, String), PendingLogin>>>,
+    grant_locks: Arc<OAuthGrantLocks>,
+    encryption_key: Option<[u8; 32]>,
 }
 
 impl McpOAuthService {
-    pub fn new(token_repo: Arc<dyn IOAuthTokenRepository>, http_client: reqwest::Client) -> Self {
+    pub fn new(token_repo: Arc<dyn IOAuthTokenRepository>, _http_client: reqwest::Client) -> Self {
+        // OAuth needs a separate client: following redirects can forward credentials.
+        // Keep the constructor compatible with existing host composition.
         Self {
             token_repo,
-            http_client,
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            grant_locks: Arc::default(),
+            encryption_key: None,
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Public API
-    // -----------------------------------------------------------------------
+    /// Use the host's existing storage key for OAuth credentials at rest.
+    pub fn with_encryption_key(mut self, key: [u8; 32]) -> Self {
+        self.encryption_key = Some(key);
+        self
+    }
 
-    /// Check whether the given server URL has a valid (non-expired) OAuth token.
+    fn encode_token(&self, token: &str) -> Result<String, McpError> {
+        match &self.encryption_key {
+            Some(key) => aionui_common::encrypt_string(token, key)
+                .map(|encrypted| format!("aionui-oauth-v1:{encrypted}"))
+                .map_err(|_| McpError::OAuth("Could not encrypt MCP OAuth credentials".into())),
+            None => Ok(token.into()),
+        }
+    }
+
+    fn decode_token(&self, token: &str) -> Result<String, McpError> {
+        let Some(encrypted) = token.strip_prefix("aionui-oauth-v1:") else {
+            return Ok(token.into());
+        };
+        let key = self
+            .encryption_key
+            .as_ref()
+            .ok_or_else(|| McpError::OAuth("The MCP OAuth storage key is unavailable".into()))?;
+        aionui_common::decrypt_string(encrypted, key)
+            .map_err(|_| McpError::OAuth("Could not decrypt MCP OAuth credentials; sign in again".into()))
+    }
+
     pub async fn check_oauth_status(&self, user_id: &str, server_url: &str) -> Result<OAuthStatusResponse, McpError> {
-        let authenticated = self.has_valid_token(user_id, server_url).await?;
+        let authenticated = self.get_token(user_id, server_url).await?.is_some();
         Ok(OAuthStatusResponse { authenticated })
     }
 
-    /// Start the OAuth PKCE login flow for the given MCP server URL.
-    ///
-    /// 1. Discover authorization/token endpoints
-    /// 2. Generate PKCE challenge
-    /// 3. Start local callback server on a random port
-    /// 4. Build authorization URL and open it in the system browser
-    /// 5. Wait for the redirect with the authorization code
-    /// 6. Exchange code for tokens and persist them
+    /// Discover, register, open the authorization page, validate the callback, and save tokens.
     pub async fn login(&self, user_id: &str, server_url: &str) -> Result<OAuthLoginResponse, McpError> {
-        let (authorize_url, listener) = self.prepare_login_flow(user_id, server_url).await?;
-
-        // Open browser.
-        debug!(url = %authorize_url, "Opening browser for OAuth authorization");
-        if let Err(e) = open::that(&authorize_url) {
-            warn!("Failed to open browser: {e}");
-        }
-
-        // Wait for callback.
-        let (code, state) = match self.wait_for_callback(user_id, listener).await {
-            Ok(callback) => callback,
-            Err(e) => {
-                self.clear_pending_for_user(user_id).await;
-                return Ok(OAuthLoginResponse {
-                    success: false,
-                    error: Some(e.to_string()),
-                });
+        let prepared = match self.prepare_login_flow(user_id, server_url).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let McpError::OAuth(message) = &error {
+                    warn!(stage = "prepare", reason = message, "MCP OAuth login failed");
+                } else {
+                    warn!(stage = "prepare", "MCP OAuth login failed");
+                }
+                return Err(error);
             }
         };
-
-        // Exchange code for tokens.
-        match self.exchange_code(user_id, server_url, code, state).await {
-            Ok(()) => Ok(OAuthLoginResponse {
-                success: true,
-                error: None,
-            }),
-            Err(e) => {
-                self.clear_pending_for_user(user_id).await;
+        info!(stage = "authorize", "MCP OAuth authorization prepared");
+        if open::that(prepared.authorize_url.as_str()).is_err() {
+            warn!(stage = "browser", "MCP OAuth browser launch failed");
+            return Ok(OAuthLoginResponse {
+                success: false,
+                error: Some("Could not open the system browser for MCP OAuth authorization".into()),
+            });
+        }
+        let result = async {
+            let code = Self::wait_for_callback(prepared.listener, &prepared.pending, CALLBACK_TIMEOUT).await?;
+            self.exchange_code(prepared.pending, code).await
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                info!(stage = "complete", "MCP OAuth login completed");
+                Ok(OAuthLoginResponse {
+                    success: true,
+                    error: None,
+                })
+            }
+            Err(error) => {
+                warn!(stage = "callback_or_token", "MCP OAuth login failed");
+                let message = match error {
+                    McpError::OAuth(message) => message,
+                    _ => "Could not save MCP OAuth credentials".into(),
+                };
                 Ok(OAuthLoginResponse {
                     success: false,
-                    error: Some(e.to_string()),
+                    error: Some(message),
                 })
             }
         }
     }
 
-    /// Logout from the given MCP server URL (delete stored token).
-    ///
-    /// Idempotent: returns Ok even if no token was stored.
     pub async fn logout(&self, user_id: &str, server_url: &str) -> Result<(), McpError> {
+        let lock = self
+            .grant_locks
+            .entry((user_id.into(), server_url.into()))
+            .or_default()
+            .clone();
+        let _guard = lock.lock().await;
         match self.token_repo.delete(user_id, server_url).await {
-            Ok(()) => {
-                debug!(server_url, "OAuth token deleted");
-                Ok(())
-            }
-            Err(aionui_db::DbError::NotFound(_)) => {
-                debug!(server_url, "No OAuth token to delete (idempotent)");
-                Ok(())
-            }
-            Err(e) => Err(McpError::Database(e)),
+            Ok(()) | Err(aionui_db::DbError::NotFound(_)) => Ok(()),
+            Err(error) => Err(McpError::Database(error)),
         }
     }
 
-    /// Return the list of server URLs that have stored OAuth tokens.
     pub async fn get_authenticated_servers(&self, user_id: &str) -> Result<Vec<String>, McpError> {
-        let urls = self.token_repo.list_authenticated_urls(user_id).await?;
-        Ok(urls)
+        Ok(self.token_repo.list_authenticated_urls(user_id).await?)
     }
 
-    /// Get a valid access token for the given server URL.
-    ///
-    /// If the stored token is expired and a refresh token is available,
-    /// automatically refreshes before returning.
-    /// Returns `None` if no token is stored for this URL.
+    /// Return a usable token. Expired tokens are never sent after refresh fails.
     pub async fn get_token(&self, user_id: &str, server_url: &str) -> Result<Option<String>, McpError> {
-        let row = match self.token_repo.get_by_url(user_id, server_url).await? {
-            Some(row) => row,
-            None => return Ok(None),
+        // Read again after taking the grant lock so refresh-token rotation is never raced.
+        let lock = self
+            .grant_locks
+            .entry((user_id.into(), server_url.into()))
+            .or_default()
+            .clone();
+        let _guard = lock.lock().await;
+        let Some(mut row) = self.token_repo.get_by_url(user_id, server_url).await? else {
+            return Ok(None);
         };
-
-        // Check if token is expired (with safety margin).
+        // Legacy grants must obey the same transport policy before they can be forwarded.
+        validate_oauth_url(server_url)?;
+        let needs_encryption = self.encryption_key.is_some()
+            && (!row.access_token.starts_with("aionui-oauth-v1:")
+                || row
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|token| !token.starts_with("aionui-oauth-v1:")));
+        row.access_token = self.decode_token(&row.access_token)?;
+        row.refresh_token = row
+            .refresh_token
+            .as_deref()
+            .map(|token| self.decode_token(token))
+            .transpose()?;
+        if needs_encryption {
+            let access = self.encode_token(&row.access_token)?;
+            let refresh = row
+                .refresh_token
+                .as_deref()
+                .map(|token| self.encode_token(token))
+                .transpose()?;
+            self.token_repo
+                .upsert(UpsertOAuthTokenParams {
+                    user_id,
+                    server_url,
+                    access_token: &access,
+                    refresh_token: refresh.as_deref(),
+                    token_type: &row.token_type,
+                    expires_at: row.expires_at,
+                    client_metadata: row.client_metadata.as_deref(),
+                })
+                .await?;
+        }
         if let Some(expires_at) = row.expires_at {
-            let now = now_ms();
-            if now >= expires_at - EXPIRY_MARGIN_MS
-                && let Some(ref refresh_token) = row.refresh_token
-            {
-                match self.refresh_token(user_id, server_url, refresh_token).await {
-                    Ok(new_token) => return Ok(Some(new_token)),
-                    Err(e) => {
-                        warn!(
-                            server_url,
-                            error = %e,
-                            "Token refresh failed, returning expired token"
-                        );
+            let remaining = expires_at.saturating_sub(now_ms());
+            if remaining <= EXPIRY_MARGIN_MS {
+                if let Some(refresh_token) = row.refresh_token.as_deref() {
+                    match self
+                        .refresh_token(user_id, server_url, refresh_token, row.client_metadata.as_deref())
+                        .await
+                    {
+                        Ok(token) => return Ok(Some(token)),
+                        Err(_) => warn!(stage = "refresh", "MCP OAuth token refresh failed"),
                     }
+                }
+                if remaining <= 0 {
+                    return Ok(None);
                 }
             }
         }
-
         Ok(Some(row.access_token))
     }
 
-    // -----------------------------------------------------------------------
-    // Internal helpers
-    // -----------------------------------------------------------------------
+    fn http_client() -> Result<reqwest::Client, McpError> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|_| McpError::OAuth("Could not initialize the OAuth HTTP client".into()))
+    }
 
-    /// Discover endpoints, build OAuth client, generate PKCE, bind callback
-    /// server, store pending state, and return the authorization URL + listener.
-    async fn prepare_login_flow(&self, user_id: &str, server_url: &str) -> Result<(String, TcpListener), McpError> {
-        let metadata = self.discover_endpoints(server_url).await?;
-
-        let auth_url_str = metadata.authorization_endpoint.clone();
-        let token_url_str = metadata.token_endpoint.clone();
-
-        let auth_url = AuthUrl::new(metadata.authorization_endpoint)
-            .map_err(|e| McpError::OAuth(format!("Invalid auth URL: {e}")))?;
-        let token_url =
-            TokenUrl::new(metadata.token_endpoint).map_err(|e| McpError::OAuth(format!("Invalid token URL: {e}")))?;
-
+    async fn prepare_login_flow(&self, user_id: &str, server_url: &str) -> Result<PreparedLogin, McpError> {
+        let http = Self::http_client()?;
+        let discovered = discover(&http, server_url).await?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|e| McpError::OAuth(format!("Failed to bind callback server: {e}")))?;
-        let callback_port = listener
+            .map_err(|_| McpError::OAuth("Could not bind the OAuth callback listener".into()))?;
+        let address = listener
             .local_addr()
-            .map_err(|e| McpError::OAuth(format!("Failed to get callback port: {e}")))?
-            .port();
-
-        let redirect_url_str = format!("http://127.0.0.1:{callback_port}/callback");
-        let redirect = RedirectUrl::new(redirect_url_str.clone())
-            .map_err(|e| McpError::OAuth(format!("Invalid redirect URL: {e}")))?;
-
-        let client = BasicClient::new(ClientId::new(DEFAULT_CLIENT_ID.to_string()))
-            .set_auth_uri(auth_url)
-            .set_token_uri(token_url)
-            .set_redirect_uri(redirect);
-
-        let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-
-        let (authorize_url, csrf_token) = client
-            .authorize_url(CsrfToken::new_random)
-            .set_pkce_challenge(pkce_challenge)
-            .url();
-
-        {
-            let mut pending = self.pending.lock().await;
-            let state = csrf_token.secret().clone();
-            pending.insert(
-                (user_id.to_string(), state),
-                PendingLogin {
-                    csrf_token,
-                    pkce_verifier,
-                    auth_url: auth_url_str,
-                    token_url: token_url_str,
-                    redirect_url: redirect_url_str,
-                },
-            );
+            .map_err(|_| McpError::OAuth("Could not determine the OAuth callback port".into()))?;
+        // Each issuer/transaction has a distinct registered redirect URI as a mix-up defense.
+        let callback_id = CsrfToken::new_random();
+        let redirect_url = Url::parse(&format!("http://{address}/callback/{}", callback_id.secret()))
+            .map_err(|_| McpError::OAuth("Could not construct the OAuth callback URL".into()))?;
+        let registration_endpoint = discovered.metadata.registration_endpoint.as_deref().ok_or_else(|| {
+            McpError::OAuth("The authorization server does not support dynamic client registration".into())
+        })?;
+        let registration_url = validate_oauth_url(registration_endpoint)?;
+        let mut registration_request = serde_json::json!({
+            "client_name": "HQBuddy",
+            "redirect_uris": [redirect_url.as_str()],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        });
+        if !discovered.scopes.is_empty() {
+            registration_request["scope"] = discovered.scopes.join(" ").into();
         }
-
-        Ok((authorize_url.to_string(), listener))
-    }
-
-    /// Check if a valid (non-expired) token exists for the URL.
-    async fn has_valid_token(&self, user_id: &str, server_url: &str) -> Result<bool, McpError> {
-        let row = match self.token_repo.get_by_url(user_id, server_url).await? {
-            Some(row) => row,
-            None => return Ok(false),
-        };
-
-        if let Some(expires_at) = row.expires_at
-            && now_ms() >= expires_at
-        {
-            return Ok(false);
-        }
-
-        Ok(true)
-    }
-
-    /// Discover OAuth authorization server metadata.
-    ///
-    /// Tries `.well-known/oauth-authorization-server` first,
-    /// falls back to `.well-known/openid-configuration`.
-    async fn discover_endpoints(&self, server_url: &str) -> Result<OAuthServerMetadata, McpError> {
-        let base = server_url.trim_end_matches('/');
-
-        let well_known_url = format!("{base}/.well-known/oauth-authorization-server");
-        if let Ok(metadata) = self.fetch_metadata(&well_known_url).await {
-            debug!(server_url, "Discovered OAuth metadata via RFC 8414");
-            return Ok(metadata);
-        }
-
-        let oidc_url = format!("{base}/.well-known/openid-configuration");
-        if let Ok(metadata) = self.fetch_metadata(&oidc_url).await {
-            debug!(server_url, "Discovered OAuth metadata via OIDC");
-            return Ok(metadata);
-        }
-
-        Err(McpError::OAuth(format!(
-            "Failed to discover OAuth endpoints for '{server_url}': \
-             no .well-known/oauth-authorization-server or \
-             .well-known/openid-configuration found"
-        )))
-    }
-
-    /// Fetch and parse OAuth server metadata from a URL.
-    async fn fetch_metadata(&self, url: &str) -> Result<OAuthServerMetadata, McpError> {
-        let resp = self
-            .http_client
-            .get(url)
+        let mut response = http
+            .post(registration_url)
+            .json(&registration_request)
             .send()
             .await
-            .map_err(|e| McpError::OAuth(format!("HTTP request failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            return Err(McpError::OAuth(format!("Metadata endpoint returned {}", resp.status())));
+            .map_err(|_| McpError::OAuth("OAuth client registration request failed".into()))?;
+        if !response.status().is_success() {
+            return Err(McpError::OAuth(format!(
+                "OAuth client registration returned HTTP {}",
+                response.status().as_u16()
+            )));
         }
-
-        resp.json()
+        let mut registration_body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|e| McpError::OAuth(format!("Failed to parse metadata: {e}")))
-    }
-
-    /// Wait for the OAuth callback redirect on the given listener.
-    async fn wait_for_callback(&self, user_id: &str, listener: TcpListener) -> Result<(String, String), McpError> {
-        let (code_tx, code_rx) = tokio::sync::oneshot::channel::<Result<(String, String), McpError>>();
-        let pending = self.pending.clone();
-        let user_id = user_id.to_string();
-
-        tokio::spawn(async move {
-            let result = Self::handle_callback_connection(&user_id, listener, pending).await;
-            let _ = code_tx.send(result);
-        });
-
-        match tokio::time::timeout(CALLBACK_TIMEOUT, code_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(McpError::OAuth("Callback channel closed unexpectedly".to_string())),
-            Err(_) => Err(McpError::OAuth(
-                "OAuth callback timed out — no redirect received within 120s".to_string(),
-            )),
+            .map_err(|_| McpError::OAuth("Could not read OAuth client registration metadata".into()))?
+        {
+            if registration_body.len() + chunk.len() > 1024 * 1024 {
+                return Err(McpError::OAuth(
+                    "OAuth client registration metadata is too large".into(),
+                ));
+            }
+            registration_body.extend_from_slice(&chunk);
         }
-    }
-
-    /// Handle a single HTTP connection on the callback server.
-    async fn handle_callback_connection(
-        user_id: &str,
-        listener: TcpListener,
-        pending: Arc<Mutex<HashMap<(String, String), PendingLogin>>>,
-    ) -> Result<(String, String), McpError> {
-        let (mut stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| McpError::OAuth(format!("Failed to accept connection: {e}")))?;
-
-        let mut buf = vec![0u8; 4096];
-        let n = stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| McpError::OAuth(format!("Failed to read request: {e}")))?;
-
-        let request = String::from_utf8_lossy(&buf[..n]);
-        let (code, state) = parse_callback_query(&request)?;
-
-        // Validate CSRF state.
-        let guard = pending.lock().await;
-        let pending_login = guard
-            .get(&(user_id.to_string(), state.clone()))
-            .ok_or_else(|| McpError::OAuth("No pending login state".to_string()))?;
-
-        if state != *pending_login.csrf_token.secret() {
-            return Err(McpError::OAuth("CSRF state mismatch".to_string()));
+        let registration: ClientRegistration = serde_json::from_slice(&registration_body).map_err(|_| {
+            McpError::OAuth("The authorization server returned invalid client registration metadata".into())
+        })?;
+        if registration.client_id.trim().is_empty()
+            || registration
+                .token_endpoint_auth_method
+                .as_deref()
+                .is_some_and(|method| method != "none")
+            || registration
+                .redirect_uris
+                .as_ref()
+                .is_some_and(|uris| !uris.iter().any(|uri| uri == redirect_url.as_str()))
+        {
+            return Err(McpError::OAuth(
+                "The authorization server did not register the requested public client".into(),
+            ));
         }
-
-        // Send a success response to the browser.
-        let response = "HTTP/1.1 200 OK\r\n\
-            Content-Type: text/html; charset=utf-8\r\n\
-            Connection: close\r\n\r\n\
-            <html><body><h1>Authorization successful!</h1>\
-            <p>You can close this window and return to AionUi.</p>\
-            </body></html>";
-
-        let _ = stream.write_all(response.as_bytes()).await;
-
-        Ok((code, state))
-    }
-
-    /// Build a no-redirect reqwest client for OAuth token exchange.
-    fn build_no_redirect_client() -> Result<reqwest::Client, McpError> {
-        reqwest::ClientBuilder::new()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| McpError::OAuth(format!("Failed to build HTTP client: {e}")))
-    }
-
-    /// Exchange the authorization code for tokens and persist them.
-    async fn exchange_code(
-        &self,
-        user_id: &str,
-        server_url: &str,
-        code: String,
-        state: String,
-    ) -> Result<(), McpError> {
-        let (auth_url_str, token_url_str, redirect_url_str, pkce_verifier) = {
-            let mut guard = self.pending.lock().await;
-            let pending = guard
-                .remove(&(user_id.to_string(), state))
-                .ok_or_else(|| McpError::OAuth("No pending login state".to_string()))?;
-            (
-                pending.auth_url,
-                pending.token_url,
-                pending.redirect_url,
-                pending.pkce_verifier,
+        let client = BasicClient::new(ClientId::new(registration.client_id.clone()))
+            .set_auth_uri(
+                oauth2::AuthUrl::new(discovered.metadata.authorization_endpoint.clone())
+                    .map_err(|_| McpError::OAuth("Invalid OAuth authorization endpoint".into()))?,
             )
-        };
+            .set_redirect_uri(
+                RedirectUrl::new(redirect_url.to_string())
+                    .map_err(|_| McpError::OAuth("Invalid OAuth redirect URI".into()))?,
+            );
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let mut request = client
+            .authorize_url(CsrfToken::new_random)
+            .set_pkce_challenge(challenge)
+            .add_extra_param("resource", discovered.resource.clone());
+        for scope in discovered.scopes {
+            request = request.add_scope(Scope::new(scope));
+        }
+        let (authorize_url, state) = request.url();
+        Ok(PreparedLogin {
+            authorize_url,
+            listener,
+            pending: PendingLogin {
+                user_id: user_id.into(),
+                server_url: server_url.into(),
+                state,
+                pkce_verifier: verifier,
+                redirect_url,
+                issuer: discovered.metadata.issuer,
+                require_issuer: discovered.metadata.authorization_response_iss_parameter_supported,
+                client: OAuthClientMetadata {
+                    client_id: registration.client_id,
+                    token_endpoint: discovered.metadata.token_endpoint,
+                    resource: discovered.resource,
+                },
+            },
+        })
+    }
 
-        let auth_url = AuthUrl::new(auth_url_str).map_err(|e| McpError::OAuth(format!("Invalid auth URL: {e}")))?;
-        let token_url = TokenUrl::new(token_url_str).map_err(|e| McpError::OAuth(format!("Invalid token URL: {e}")))?;
-        let redirect =
-            RedirectUrl::new(redirect_url_str).map_err(|e| McpError::OAuth(format!("Invalid redirect URL: {e}")))?;
+    async fn wait_for_callback(
+        listener: TcpListener,
+        pending: &PendingLogin,
+        timeout: Duration,
+    ) -> Result<String, McpError> {
+        // The listener is owned by this future: timeout/cancellation drops it without an orphan task.
+        tokio::time::timeout(timeout, async {
+            loop {
+                let (mut stream, _) = listener.accept().await
+                    .map_err(|_| McpError::OAuth("Could not accept the OAuth callback".into()))?;
+                let callback = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut request = Vec::new();
+                    loop {
+                        let mut buffer = [0; 1024];
+                        let count = stream.read(&mut buffer).await.map_err(|_| ())?;
+                        if count == 0 || request.len() + count > MAX_CALLBACK_BYTES {
+                            return Err(());
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                        if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                            return Ok(request);
+                        }
+                    }
+                }).await;
+                let result = match callback {
+                    Ok(Ok(request)) => Self::parse_callback(&request, pending),
+                    _ => Err(McpError::OAuth("Invalid OAuth callback request".into())),
+                };
+                let (status, body) = match &result {
+                    Ok(_) => ("200 OK", "Authorization response received. Return to HQBuddy to finish signing in."),
+                    Err(_) => ("400 Bad Request", "Invalid OAuth callback."),
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes()).await;
+                match result {
+                    Ok(code) => return Ok(code),
+                    Err(McpError::OAuth(message)) if message == "OAuth authorization was denied" => {
+                        return Err(McpError::OAuth(message));
+                    }
+                    _ => continue,
+                }
+            }
+        }).await.map_err(|_| McpError::OAuth("OAuth callback timed out after 120 seconds".into()))?
+    }
 
-        let client = BasicClient::new(ClientId::new(DEFAULT_CLIENT_ID.to_string()))
-            .set_auth_uri(auth_url)
-            .set_token_uri(token_url)
-            .set_redirect_uri(redirect);
+    fn parse_callback(request: &[u8], pending: &PendingLogin) -> Result<String, McpError> {
+        let invalid = || McpError::OAuth("Invalid OAuth callback".into());
+        let request = std::str::from_utf8(request).map_err(|_| invalid())?;
+        let first = request.lines().next().ok_or_else(invalid)?;
+        let mut parts = first.split_whitespace();
+        if parts.next() != Some("GET") {
+            return Err(invalid());
+        }
+        let target = parts.next().ok_or_else(invalid)?;
+        if !target.starts_with('/')
+            || target.starts_with("//")
+            || parts.next() != Some("HTTP/1.1")
+            || parts.next().is_some()
+        {
+            return Err(invalid());
+        }
+        let url = pending.redirect_url.join(target).map_err(|_| invalid())?;
+        if url.origin() != pending.redirect_url.origin()
+            || url.path() != pending.redirect_url.path()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let mut code = None;
+        let mut state = None;
+        let mut issuer = None;
+        let mut error = None;
+        for (key, value) in url.query_pairs() {
+            let slot = match key.as_ref() {
+                "code" => &mut code,
+                "state" => &mut state,
+                "iss" => &mut issuer,
+                "error" => &mut error,
+                _ => continue,
+            };
+            if slot.replace(value.into_owned()).is_some() {
+                return Err(invalid());
+            }
+        }
+        if state.as_deref() != Some(pending.state.secret().as_str()) {
+            return Err(invalid());
+        }
+        if issuer.as_deref().is_some_and(|issuer| issuer != pending.issuer)
+            || (pending.require_issuer && issuer.is_none())
+        {
+            return Err(invalid());
+        }
+        if error.is_some() {
+            if code.is_some() {
+                return Err(invalid());
+            }
+            return Err(McpError::OAuth("OAuth authorization was denied".into()));
+        }
+        code.filter(|code| !code.is_empty()).ok_or_else(invalid)
+    }
 
-        let http_client = Self::build_no_redirect_client()?;
-
-        let token_result = client
+    async fn exchange_code(&self, pending: PendingLogin, code: String) -> Result<(), McpError> {
+        let client = BasicClient::new(ClientId::new(pending.client.client_id.clone()))
+            .set_auth_type(AuthType::RequestBody)
+            .set_token_uri(
+                TokenUrl::new(pending.client.token_endpoint.clone())
+                    .map_err(|_| McpError::OAuth("Invalid OAuth token endpoint".into()))?,
+            )
+            .set_redirect_uri(
+                RedirectUrl::new(pending.redirect_url.to_string())
+                    .map_err(|_| McpError::OAuth("Invalid OAuth redirect URI".into()))?,
+            );
+        let http = Self::http_client()?;
+        let token = client
             .exchange_code(AuthorizationCode::new(code))
-            .set_pkce_verifier(pkce_verifier)
-            .request_async(&http_client)
+            .set_pkce_verifier(pending.pkce_verifier)
+            .add_extra_param("resource", pending.client.resource.clone())
+            .request_async(&http)
             .await
-            .map_err(|e| McpError::OAuth(format!("Token exchange failed: {e}")))?;
-
-        self.persist_token(user_id, server_url, &token_result).await?;
-        debug!(server_url, "OAuth tokens stored successfully");
+            .map_err(|_| McpError::OAuth("OAuth token exchange failed".into()))?;
+        let metadata = serde_json::to_string(&pending.client)?;
+        let access = self.encode_token(token.access_token().secret())?;
+        let refresh = token
+            .refresh_token()
+            .map(|token| self.encode_token(token.secret()))
+            .transpose()?;
+        let expires_at: Option<TimestampMs> = token
+            .expires_in()
+            .map(|duration| now_ms().saturating_add(duration.as_millis().min(i64::MAX as u128) as i64));
+        self.token_repo
+            .upsert(UpsertOAuthTokenParams {
+                user_id: &pending.user_id,
+                server_url: &pending.server_url,
+                access_token: &access,
+                refresh_token: refresh.as_deref(),
+                token_type: "bearer",
+                expires_at,
+                client_metadata: Some(&metadata),
+            })
+            .await?;
         Ok(())
     }
 
-    /// Refresh an expired access token using the refresh token.
     async fn refresh_token(
         &self,
         user_id: &str,
         server_url: &str,
-        refresh_token_value: &str,
+        refresh_token: &str,
+        metadata: Option<&str>,
     ) -> Result<String, McpError> {
-        let metadata = self.discover_endpoints(server_url).await?;
-        let token_url =
-            TokenUrl::new(metadata.token_endpoint).map_err(|e| McpError::OAuth(format!("Invalid token URL: {e}")))?;
-
-        let client = BasicClient::new(ClientId::new(DEFAULT_CLIENT_ID.to_string())).set_token_uri(token_url);
-
-        let http_client = Self::build_no_redirect_client()?;
-
-        let refresh_token = RefreshToken::new(refresh_token_value.to_string());
-        let token_result = client
-            .exchange_refresh_token(&refresh_token)
-            .request_async(&http_client)
+        let metadata = metadata.ok_or_else(|| {
+            McpError::OAuth("MCP OAuth login must be renewed before refreshing this legacy token".into())
+        })?;
+        let metadata: OAuthClientMetadata = serde_json::from_str(metadata)
+            .map_err(|_| McpError::OAuth("Invalid saved OAuth client metadata".into()))?;
+        validate_oauth_url(&metadata.token_endpoint)?;
+        if validate_oauth_url(&metadata.resource)? != validate_oauth_url(server_url)?
+            || metadata.client_id.trim().is_empty()
+        {
+            return Err(McpError::OAuth(
+                "Saved OAuth grant does not match this MCP resource".into(),
+            ));
+        }
+        let client = BasicClient::new(ClientId::new(metadata.client_id.clone()))
+            .set_auth_type(AuthType::RequestBody)
+            .set_token_uri(
+                TokenUrl::new(metadata.token_endpoint.clone())
+                    .map_err(|_| McpError::OAuth("Invalid OAuth token endpoint".into()))?,
+            );
+        let http = Self::http_client()?;
+        let refresh = RefreshToken::new(refresh_token.into());
+        let token = client
+            .exchange_refresh_token(&refresh)
+            .add_extra_param("resource", metadata.resource.clone())
+            .request_async(&http)
             .await
-            .map_err(|e| McpError::OAuth(format!("Token refresh failed: {e}")))?;
-
-        let new_access_token = token_result.access_token().secret().clone();
-
-        let expires_at: Option<TimestampMs> = token_result.expires_in().map(|d| now_ms() + d.as_millis() as i64);
-
-        // Prefer new refresh_token if provided, otherwise keep the old one.
-        let new_refresh = token_result
-            .refresh_token()
-            .map(|t| t.secret().as_str())
-            .unwrap_or(refresh_token_value);
-
+            .map_err(|_| McpError::OAuth("OAuth token refresh failed".into()))?;
+        let value = token.access_token().secret().clone();
+        let stored_access = self.encode_token(&value)?;
+        let stored_refresh = self.encode_token(
+            token
+                .refresh_token()
+                .map(|token| token.secret().as_str())
+                .unwrap_or(refresh_token),
+        )?;
+        let encoded_metadata = serde_json::to_string(&metadata)?;
+        let expires_at: Option<TimestampMs> = token
+            .expires_in()
+            .map(|duration| now_ms().saturating_add(duration.as_millis().min(i64::MAX as u128) as i64));
         self.token_repo
             .upsert(UpsertOAuthTokenParams {
                 user_id,
                 server_url,
-                access_token: &new_access_token,
-                refresh_token: Some(new_refresh),
+                access_token: &stored_access,
+                refresh_token: Some(&stored_refresh),
                 token_type: "bearer",
                 expires_at,
+                client_metadata: Some(&encoded_metadata),
             })
             .await?;
-
-        debug!(server_url, "OAuth token refreshed successfully");
-        Ok(new_access_token)
-    }
-
-    /// Persist token response to DB.
-    async fn persist_token<TR: TokenResponse>(
-        &self,
-        user_id: &str,
-        server_url: &str,
-        token_result: &TR,
-    ) -> Result<(), McpError> {
-        let expires_at: Option<TimestampMs> = token_result.expires_in().map(|d| now_ms() + d.as_millis() as i64);
-
-        self.token_repo
-            .upsert(UpsertOAuthTokenParams {
-                user_id,
-                server_url,
-                access_token: token_result.access_token().secret(),
-                refresh_token: token_result.refresh_token().map(|t| t.secret().as_str()),
-                token_type: "bearer",
-                expires_at,
-            })
-            .await?;
-
-        Ok(())
-    }
-
-    /// Clear the pending login state.
-    async fn clear_pending_for_user(&self, user_id: &str) {
-        let mut guard = self.pending.lock().await;
-        guard.retain(|(pending_user_id, _), _| pending_user_id != user_id);
+        Ok(value)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Query parameter parsing
-// ---------------------------------------------------------------------------
-
-/// Parse `code` and `state` from the first line of an HTTP request.
-///
-/// Expects: `GET /callback?code=xxx&state=yyy HTTP/1.1`
-fn parse_callback_query(request: &str) -> Result<(String, String), McpError> {
-    let first_line = request
-        .lines()
-        .next()
-        .ok_or_else(|| McpError::OAuth("Empty HTTP request".to_string()))?;
-
-    let path = first_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| McpError::OAuth("Malformed HTTP request line".to_string()))?;
-
-    let query_str = path
-        .split_once('?')
-        .map(|(_, q)| q)
-        .ok_or_else(|| McpError::OAuth("No query parameters in callback".to_string()))?;
-
-    let mut code = None;
-    let mut state = None;
-
-    for pair in query_str.split('&') {
-        if let Some((key, value)) = pair.split_once('=') {
-            match key {
-                "code" => code = Some(url_decode(value)),
-                "state" => state = Some(url_decode(value)),
-                _ => {}
-            }
-        }
-    }
-
-    let code = code.ok_or_else(|| McpError::OAuth("Missing 'code' in callback".to_string()))?;
-    let state = state.ok_or_else(|| McpError::OAuth("Missing 'state' in callback".to_string()))?;
-
-    Ok((code, state))
-}
-
-/// Minimal percent-decoding for query parameter values.
-fn url_decode(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut chars = input.bytes();
-
-    while let Some(b) = chars.next() {
-        if b == b'%' {
-            let hi = chars.next();
-            let lo = chars.next();
-            if let (Some(h), Some(l)) = (hi, lo) {
-                let hex = [h, l];
-                if let Ok(s) = std::str::from_utf8(&hex)
-                    && let Ok(byte) = u8::from_str_radix(s, 16)
-                {
-                    result.push(byte as char);
-                    continue;
-                }
-                // Malformed percent-encoding: keep as-is.
-                result.push('%');
-                result.push(h as char);
-                result.push(l as char);
-            }
-        } else if b == b'+' {
-            result.push(' ');
-        } else {
-            result.push(b as char);
-        }
-    }
-
-    result
-}
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aionui_db::{Database, SqliteOAuthTokenRepository};
+    use axum::{
+        Json, Router,
+        extract::{Form, State},
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use tokio::sync::Mutex;
 
-    const TEST_USER_ID: &str = "user-1";
+    const USER: &str = "system_default_user";
 
-    // -- parse_callback_query ------------------------------------------------
-
-    #[test]
-    fn parse_valid_callback_query() {
-        let request = "GET /callback?code=abc123&state=xyz789 HTTP/1.1\r\nHost: localhost\r\n";
-        let (code, state) = parse_callback_query(request).unwrap();
-        assert_eq!(code, "abc123");
-        assert_eq!(state, "xyz789");
+    #[derive(Clone)]
+    struct Provider {
+        base: String,
+        registrations: Arc<Mutex<Vec<Value>>>,
+        tokens: Arc<Mutex<Vec<HashMap<String, String>>>>,
+        registration_error: bool,
     }
 
-    #[test]
-    fn parse_callback_query_reversed_params() {
-        let request = "GET /callback?state=s1&code=c1 HTTP/1.1\r\n";
-        let (code, state) = parse_callback_query(request).unwrap();
-        assert_eq!(code, "c1");
-        assert_eq!(state, "s1");
+    async fn provider(registration_error: bool) -> (Provider, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let state = Provider {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            registrations: Arc::default(),
+            tokens: Arc::default(),
+            registration_error,
+        };
+        let router = Router::new()
+            .route("/v2/mcp", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/.well-known/oauth-protected-resource/v2/mcp", get(|State(state): State<Provider>| async move {
+                Json(json!({"resource":format!("{}/v2/mcp",state.base), "authorization_servers":[state.base], "scopes_supported":["mcp.access"]}))
+            }))
+            .route("/.well-known/oauth-authorization-server", get(|State(state): State<Provider>| async move {
+                Json(json!({"issuer":state.base,"authorization_endpoint":format!("{}/authorize",state.base),
+                    "token_endpoint":format!("{}/token",state.base),"registration_endpoint":format!("{}/register",state.base),
+                    "code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true}))
+            }))
+            .route("/register", post(|State(state): State<Provider>, Json(body): Json<Value>| async move {
+                state.registrations.lock().await.push(body.clone());
+                if state.registration_error {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error_description":"secret-provider-body"}))).into_response();
+                }
+                (StatusCode::CREATED, Json(json!({"client_id":"registered-client", "token_endpoint_auth_method":"none", "redirect_uris":body["redirect_uris"]}))).into_response()
+            }))
+            .route("/token", post(|State(state): State<Provider>, Form(body): Form<HashMap<String,String>>| async move {
+                let refresh = body.get("grant_type").is_some_and(|value| value == "refresh_token");
+                state.tokens.lock().await.push(body);
+                Json(json!({"access_token":if refresh {"renewed-access"} else {"initial-access"},
+                    "refresh_token":if refresh {"rotated-refresh"} else {"initial-refresh"},"token_type":"Bearer","expires_in":if refresh {3600} else {1}}))
+            }))
+            .with_state(state.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (state, task)
     }
 
-    #[test]
-    fn parse_callback_query_with_extra_params() {
-        let request = "GET /callback?code=c&foo=bar&state=s HTTP/1.1\r\n";
-        let (code, state) = parse_callback_query(request).unwrap();
-        assert_eq!(code, "c");
-        assert_eq!(state, "s");
+    async fn service() -> (McpOAuthService, Arc<dyn IOAuthTokenRepository>, Database) {
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let repo: Arc<dyn IOAuthTokenRepository> = Arc::new(SqliteOAuthTokenRepository::new(db.pool().clone()));
+        (McpOAuthService::new(repo.clone(), reqwest::Client::new()), repo, db)
     }
 
-    #[test]
-    fn parse_callback_query_missing_code() {
-        let request = "GET /callback?state=s HTTP/1.1\r\n";
-        let err = parse_callback_query(request).unwrap_err();
-        assert!(err.to_string().contains("Missing 'code'"));
+    fn callback_url(pending: &PendingLogin, state: &str, issuer: &str) -> Url {
+        let mut url = pending.redirect_url.clone();
+        url.query_pairs_mut()
+            .append_pair("code", "issued-code")
+            .append_pair("state", state)
+            .append_pair("iss", issuer);
+        url
     }
 
-    #[test]
-    fn parse_callback_query_missing_state() {
-        let request = "GET /callback?code=c HTTP/1.1\r\n";
-        let err = parse_callback_query(request).unwrap_err();
-        assert!(err.to_string().contains("Missing 'state'"));
-    }
-
-    #[test]
-    fn parse_callback_query_no_query_string() {
-        let request = "GET /callback HTTP/1.1\r\n";
-        let err = parse_callback_query(request).unwrap_err();
-        assert!(err.to_string().contains("No query parameters"));
-    }
-
-    #[test]
-    fn parse_callback_query_empty_request() {
-        let err = parse_callback_query("").unwrap_err();
-        assert!(err.to_string().contains("Empty HTTP request"));
-    }
-
-    // -- url_decode ----------------------------------------------------------
-
-    #[test]
-    fn url_decode_no_encoding() {
-        assert_eq!(url_decode("hello"), "hello");
-    }
-
-    #[test]
-    fn url_decode_percent_encoded() {
-        assert_eq!(url_decode("hello%20world"), "hello world");
-    }
-
-    #[test]
-    fn url_decode_plus_sign() {
-        assert_eq!(url_decode("hello+world"), "hello world");
-    }
-
-    #[test]
-    fn url_decode_special_characters() {
-        assert_eq!(url_decode("%3D%26%3F"), "=&?");
-    }
-
-    #[test]
-    fn url_decode_mixed() {
-        assert_eq!(url_decode("a%20b+c%3Dd"), "a b c=d");
-    }
-
-    // -- McpOAuthService construction ----------------------------------------
-
-    #[test]
-    fn service_clone_is_independent() {
-        let repo: Arc<dyn IOAuthTokenRepository> = Arc::new(MockTokenRepo);
-        let http = reqwest::Client::new();
-        let svc = McpOAuthService::new(repo, http);
-        let _clone = svc.clone();
+    fn callback_request(url: &Url) -> Vec<u8> {
+        format!(
+            "GET {}?{} HTTP/1.1\r\nHost: {}\r\n\r\n",
+            url.path(),
+            url.query().unwrap_or_default(),
+            url.authority()
+        )
+        .into_bytes()
     }
 
     #[tokio::test]
-    async fn clear_pending_for_user_keeps_other_user_same_oauth_state() {
-        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new());
-        insert_pending_login(&svc, "user-a", "shared-state").await;
-        insert_pending_login(&svc, "user-b", "shared-state").await;
-
-        svc.clear_pending_for_user("user-a").await;
-
-        let pending = svc.pending.lock().await;
-        assert!(!pending.contains_key(&("user-a".to_string(), "shared-state".to_string())));
-        assert!(pending.contains_key(&("user-b".to_string(), "shared-state".to_string())));
-    }
-
-    // -- Mock repositories ---------------------------------------------------
-
-    async fn insert_pending_login(svc: &McpOAuthService, user_id: &str, state: &str) {
-        let (_, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut pending = svc.pending.lock().await;
-        pending.insert(
-            (user_id.to_string(), state.to_string()),
-            PendingLogin {
-                csrf_token: CsrfToken::new(state.to_string()),
-                pkce_verifier,
-                auth_url: "https://auth.example.com/authorize".to_string(),
-                token_url: "https://auth.example.com/token".to_string(),
-                redirect_url: "http://127.0.0.1/callback".to_string(),
-            },
+    async fn registration_pkce_callback_exchange_and_refresh_after_restart() {
+        let (provider, task) = provider(false).await;
+        let (service, repo, _db) = service().await;
+        let resource = format!("{}/v2/mcp", provider.base);
+        let prepared = service.prepare_login_flow(USER, &resource).await.unwrap();
+        let query: HashMap<_, _> = prepared.authorize_url.query_pairs().into_owned().collect();
+        assert_eq!(query["client_id"], "registered-client");
+        assert_eq!(query["response_type"], "code");
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(query["resource"], resource);
+        assert_eq!(query["scope"], "mcp.access");
+        assert!(!query.contains_key("code_verifier"));
+        let registrations = provider.registrations.lock().await;
+        assert_eq!(registrations.len(), 1);
+        assert_eq!(registrations[0]["token_endpoint_auth_method"], "none");
+        assert_eq!(
+            registrations[0]["redirect_uris"][0],
+            prepared.pending.redirect_url.as_str()
         );
+        drop(registrations);
+        let verifier = prepared.pending.pkce_verifier.secret().clone();
+        let redirect = prepared.pending.redirect_url.to_string();
+        let callback = callback_url(&prepared.pending, prepared.pending.state.secret(), &provider.base);
+        let listener_address = prepared.listener.local_addr().unwrap();
+        let receive = McpOAuthService::wait_for_callback(prepared.listener, &prepared.pending, Duration::from_secs(5));
+        let send = async {
+            let response = reqwest::get(callback).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        };
+        let (code, ()) = tokio::join!(receive, send);
+        service.exchange_code(prepared.pending, code.unwrap()).await.unwrap();
+        // The callback is single use: the listener closes after consuming its transaction.
+        assert!(tokio::net::TcpStream::connect(listener_address).await.is_err());
+        assert!(repo.get_by_url("different-user", &resource).await.unwrap().is_none());
+        let stored = repo.get_by_url(USER, &resource).await.unwrap().unwrap();
+        assert_eq!(stored.access_token, "initial-access");
+        let client: OAuthClientMetadata = serde_json::from_str(stored.client_metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(client.client_id, "registered-client");
+        assert_eq!(client.resource, resource);
+        let restarted = McpOAuthService::new(repo.clone(), reqwest::Client::new());
+        let other = restarted.clone();
+        let (first, second) = tokio::join!(restarted.get_token(USER, &resource), other.get_token(USER, &resource));
+        assert_eq!(first.unwrap().as_deref(), Some("renewed-access"));
+        assert_eq!(second.unwrap().as_deref(), Some("renewed-access"));
+        let requests = provider.tokens.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["grant_type"], "authorization_code");
+        assert_eq!(requests[0]["code_verifier"], verifier);
+        assert_eq!(requests[0]["redirect_uri"], redirect);
+        assert_eq!(requests[0]["code"], "issued-code");
+        assert_eq!(requests[1]["grant_type"], "refresh_token");
+        assert_eq!(requests[1]["refresh_token"], "initial-refresh");
+        for request in requests.iter() {
+            assert_eq!(request["client_id"], "registered-client");
+            assert_eq!(request["resource"], resource);
+            assert!(!request.contains_key("client_secret"));
+        }
+        drop(requests);
+        assert_eq!(provider.registrations.lock().await.len(), 1);
+        assert_eq!(
+            repo.get_by_url(USER, &resource)
+                .await
+                .unwrap()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("rotated-refresh")
+        );
+        task.abort();
     }
-
-    struct MockTokenRepo;
-
-    #[async_trait::async_trait]
-    impl IOAuthTokenRepository for MockTokenRepo {
-        async fn get_by_url(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<aionui_db::models::OAuthTokenRow>, aionui_db::DbError> {
-            Ok(None)
-        }
-
-        async fn upsert(
-            &self,
-            _: UpsertOAuthTokenParams<'_>,
-        ) -> Result<aionui_db::models::OAuthTokenRow, aionui_db::DbError> {
-            unimplemented!()
-        }
-
-        async fn delete(&self, _: &str, _: &str) -> Result<(), aionui_db::DbError> {
-            Ok(())
-        }
-
-        async fn list_authenticated_urls(&self, _: &str) -> Result<Vec<String>, aionui_db::DbError> {
-            Ok(vec![])
-        }
-    }
-
-    struct IdempotentDeleteRepo;
-
-    #[async_trait::async_trait]
-    impl IOAuthTokenRepository for IdempotentDeleteRepo {
-        async fn get_by_url(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<aionui_db::models::OAuthTokenRow>, aionui_db::DbError> {
-            Ok(None)
-        }
-
-        async fn upsert(
-            &self,
-            _: UpsertOAuthTokenParams<'_>,
-        ) -> Result<aionui_db::models::OAuthTokenRow, aionui_db::DbError> {
-            unimplemented!()
-        }
-
-        async fn delete(&self, _: &str, url: &str) -> Result<(), aionui_db::DbError> {
-            Err(aionui_db::DbError::NotFound(format!(
-                "OAuth token for '{url}' not found"
-            )))
-        }
-
-        async fn list_authenticated_urls(&self, _: &str) -> Result<Vec<String>, aionui_db::DbError> {
-            Ok(vec![])
-        }
-    }
-
-    struct ValidTokenRepo;
-
-    #[async_trait::async_trait]
-    impl IOAuthTokenRepository for ValidTokenRepo {
-        async fn get_by_url(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<aionui_db::models::OAuthTokenRow>, aionui_db::DbError> {
-            Ok(Some(aionui_db::models::OAuthTokenRow {
-                user_id: TEST_USER_ID.to_string(),
-                server_url: "https://example.com".to_string(),
-                access_token: "valid_access_token".to_string(),
-                refresh_token: None,
-                token_type: "bearer".to_string(),
-                expires_at: Some(now_ms() + 3_600_000),
-                created_at: now_ms(),
-                updated_at: now_ms(),
-            }))
-        }
-
-        async fn upsert(
-            &self,
-            _: UpsertOAuthTokenParams<'_>,
-        ) -> Result<aionui_db::models::OAuthTokenRow, aionui_db::DbError> {
-            unimplemented!()
-        }
-
-        async fn delete(&self, _: &str, _: &str) -> Result<(), aionui_db::DbError> {
-            Ok(())
-        }
-
-        async fn list_authenticated_urls(&self, _: &str) -> Result<Vec<String>, aionui_db::DbError> {
-            Ok(vec!["https://example.com".to_string()])
-        }
-    }
-
-    struct ExpiredTokenRepo;
-
-    #[async_trait::async_trait]
-    impl IOAuthTokenRepository for ExpiredTokenRepo {
-        async fn get_by_url(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<aionui_db::models::OAuthTokenRow>, aionui_db::DbError> {
-            Ok(Some(aionui_db::models::OAuthTokenRow {
-                user_id: TEST_USER_ID.to_string(),
-                server_url: "https://example.com".to_string(),
-                access_token: "expired_token".to_string(),
-                refresh_token: None,
-                token_type: "bearer".to_string(),
-                expires_at: Some(1000),
-                created_at: 500,
-                updated_at: 500,
-            }))
-        }
-
-        async fn upsert(
-            &self,
-            _: UpsertOAuthTokenParams<'_>,
-        ) -> Result<aionui_db::models::OAuthTokenRow, aionui_db::DbError> {
-            unimplemented!()
-        }
-
-        async fn delete(&self, _: &str, _: &str) -> Result<(), aionui_db::DbError> {
-            Ok(())
-        }
-
-        async fn list_authenticated_urls(&self, _: &str) -> Result<Vec<String>, aionui_db::DbError> {
-            Ok(vec![])
-        }
-    }
-
-    struct NoExpiryTokenRepo;
-
-    #[async_trait::async_trait]
-    impl IOAuthTokenRepository for NoExpiryTokenRepo {
-        async fn get_by_url(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<Option<aionui_db::models::OAuthTokenRow>, aionui_db::DbError> {
-            Ok(Some(aionui_db::models::OAuthTokenRow {
-                user_id: TEST_USER_ID.to_string(),
-                server_url: "https://example.com".to_string(),
-                access_token: "no_expiry_token".to_string(),
-                refresh_token: None,
-                token_type: "bearer".to_string(),
-                expires_at: None,
-                created_at: now_ms(),
-                updated_at: now_ms(),
-            }))
-        }
-
-        async fn upsert(
-            &self,
-            _: UpsertOAuthTokenParams<'_>,
-        ) -> Result<aionui_db::models::OAuthTokenRow, aionui_db::DbError> {
-            unimplemented!()
-        }
-
-        async fn delete(&self, _: &str, _: &str) -> Result<(), aionui_db::DbError> {
-            Ok(())
-        }
-
-        async fn list_authenticated_urls(&self, _: &str) -> Result<Vec<String>, aionui_db::DbError> {
-            Ok(vec!["https://example.com".to_string()])
-        }
-    }
-
-    // -- Service behavior tests ----------------------------------------------
 
     #[tokio::test]
-    async fn check_status_no_token_returns_false() {
-        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new());
-        let status = svc
-            .check_oauth_status(TEST_USER_ID, "https://example.com")
+    async fn callbacks_are_bound_to_their_transaction_and_issuer() {
+        let (provider, task) = provider(false).await;
+        let (service, _, _db) = service().await;
+        let resource = format!("{}/v2/mcp", provider.base);
+        let first = service.prepare_login_flow(USER, &resource).await.unwrap();
+        let second = service.prepare_login_flow(USER, &resource).await.unwrap();
+        let valid = callback_url(&first.pending, first.pending.state.secret(), &provider.base);
+        assert_eq!(
+            McpOAuthService::parse_callback(&callback_request(&valid), &first.pending).unwrap(),
+            "issued-code"
+        );
+        let wrong_state = callback_url(&first.pending, second.pending.state.secret(), &provider.base);
+        let wrong_issuer = callback_url(
+            &first.pending,
+            first.pending.state.secret(),
+            "https://wrong-issuer.example",
+        );
+        let wrong_path = callback_url(&second.pending, first.pending.state.secret(), &provider.base);
+        let cross_origin = format!(
+            "GET /\\evil.example{}?{} HTTP/1.1\r\n\r\n",
+            valid.path(),
+            valid.query().unwrap()
+        );
+        assert!(McpOAuthService::parse_callback(cross_origin.as_bytes(), &first.pending).is_err());
+        let mut duplicate = valid.clone();
+        duplicate
+            .query_pairs_mut()
+            .append_pair("state", first.pending.state.secret());
+        let mut no_issuer = first.pending.redirect_url.clone();
+        no_issuer
+            .query_pairs_mut()
+            .append_pair("code", "code")
+            .append_pair("state", first.pending.state.secret());
+        for callback in [wrong_state, wrong_issuer, wrong_path, duplicate, no_issuer] {
+            assert!(McpOAuthService::parse_callback(&callback_request(&callback), &first.pending).is_err());
+        }
+        let mut denied = first.pending.redirect_url.clone();
+        denied
+            .query_pairs_mut()
+            .append_pair("error", "access_denied")
+            .append_pair("error_description", "secret-body")
+            .append_pair("state", first.pending.state.secret())
+            .append_pair("iss", &provider.base);
+        assert_eq!(
+            McpOAuthService::parse_callback(&callback_request(&denied), &first.pending)
+                .unwrap_err()
+                .to_string(),
+            "OAuth error: OAuth authorization was denied"
+        );
+        assert!(provider.tokens.lock().await.is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn invalid_callback_does_not_cancel_valid_login_and_timeout_releases_listener() {
+        let (provider, task) = provider(false).await;
+        let (service, _, _db) = service().await;
+        let resource = format!("{}/v2/mcp", provider.base);
+        let prepared = service.prepare_login_flow(USER, &resource).await.unwrap();
+        let bad = callback_url(&prepared.pending, "wrong-state", &provider.base);
+        let good = callback_url(&prepared.pending, prepared.pending.state.secret(), &provider.base);
+        let receive = McpOAuthService::wait_for_callback(prepared.listener, &prepared.pending, Duration::from_secs(5));
+        let send = async {
+            assert_eq!(reqwest::get(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+            assert_eq!(reqwest::get(good).await.unwrap().status(), StatusCode::OK);
+        };
+        let (code, ()) = tokio::join!(receive, send);
+        assert_eq!(code.unwrap(), "issued-code");
+        let prepared = service.prepare_login_flow(USER, &resource).await.unwrap();
+        let address = prepared.listener.local_addr().unwrap();
+        let error = McpOAuthService::wait_for_callback(prepared.listener, &prepared.pending, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        let rebound = TcpListener::bind(address).await.unwrap();
+        drop(rebound);
+        assert!(provider.tokens.lock().await.is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn registration_failure_is_safe_and_does_not_exchange_tokens() {
+        let (provider, task) = provider(true).await;
+        let (service, repo, _db) = service().await;
+        let resource = format!("{}/v2/mcp", provider.base);
+        let error = service.login(USER, &resource).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "OAuth error: OAuth client registration returned HTTP 400"
+        );
+        assert!(!error.to_string().contains("secret-provider-body"));
+        assert!(repo.get_by_url(USER, &resource).await.unwrap().is_none());
+        assert!(provider.tokens.lock().await.is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn credentials_are_encrypted_and_legacy_tokens_are_upgraded_without_cross_user_access() {
+        let (service, repo, _db) = service().await;
+        let service = service.with_encryption_key([7; 32]);
+        let resource = "https://example.com/";
+        repo.upsert(UpsertOAuthTokenParams {
+            user_id: USER,
+            server_url: resource,
+            access_token: "legacy-access",
+            refresh_token: Some("legacy-refresh"),
+            token_type: "bearer",
+            expires_at: None,
+            client_metadata: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            service.get_token(USER, resource).await.unwrap().as_deref(),
+            Some("legacy-access")
+        );
+        assert!(service.get_token("other-user", resource).await.unwrap().is_none());
+        let stored = repo.get_by_url(USER, resource).await.unwrap().unwrap();
+        assert_ne!(stored.access_token, "legacy-access");
+        assert_ne!(stored.refresh_token.as_deref(), Some("legacy-refresh"));
+        assert_eq!(service.decode_token(&stored.access_token).unwrap(), "legacy-access");
+        assert_eq!(
+            service.decode_token(stored.refresh_token.as_deref().unwrap()).unwrap(),
+            "legacy-refresh"
+        );
+        let wrong_key = McpOAuthService::new(repo.clone(), reqwest::Client::new()).with_encryption_key([8; 32]);
+        let error = wrong_key.get_token(USER, resource).await.unwrap_err().to_string();
+        assert!(!error.contains("legacy-access"));
+        let (provider, task) = provider(false).await;
+        let resource = format!("{}/v2/mcp", provider.base);
+        let prepared = service.prepare_login_flow(USER, &resource).await.unwrap();
+        service
+            .exchange_code(prepared.pending, "issued-code".into())
             .await
             .unwrap();
-        assert!(!status.authenticated);
+        let stored = repo.get_by_url(USER, &resource).await.unwrap().unwrap();
+        assert_ne!(stored.access_token, "initial-access");
+        assert_eq!(service.decode_token(&stored.access_token).unwrap(), "initial-access");
+        let restarted = McpOAuthService::new(repo.clone(), reqwest::Client::new()).with_encryption_key([7; 32]);
+        assert_eq!(
+            restarted.get_token(USER, &resource).await.unwrap().as_deref(),
+            Some("renewed-access")
+        );
+        let stored = repo.get_by_url(USER, &resource).await.unwrap().unwrap();
+        assert_eq!(
+            restarted
+                .decode_token(stored.refresh_token.as_deref().unwrap())
+                .unwrap(),
+            "rotated-refresh"
+        );
+        // Root resource normalization must not invalidate a grant saved without a trailing slash.
+        let root_resource = format!("{}/", provider.base);
+        let metadata = serde_json::to_string(&OAuthClientMetadata {
+            client_id: "registered-client".into(),
+            token_endpoint: format!("{}/token", provider.base),
+            resource: provider.base.clone(),
+        })
+        .unwrap();
+        repo.upsert(UpsertOAuthTokenParams {
+            user_id: USER,
+            server_url: &root_resource,
+            access_token: "expired",
+            refresh_token: Some("root-refresh"),
+            token_type: "bearer",
+            expires_at: Some(1),
+            client_metadata: Some(&metadata),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            restarted.get_token(USER, &root_resource).await.unwrap().as_deref(),
+            Some("renewed-access")
+        );
+        let insecure_resource = "http://insecure.example.com/mcp";
+        repo.upsert(UpsertOAuthTokenParams {
+            user_id: USER,
+            server_url: insecure_resource,
+            access_token: "legacy-access",
+            refresh_token: None,
+            token_type: "bearer",
+            expires_at: None,
+            client_metadata: None,
+        })
+        .await
+        .unwrap();
+        assert!(restarted.get_token(USER, insecure_resource).await.is_err());
+        task.abort();
     }
 
     #[tokio::test]
-    async fn check_status_with_valid_token() {
-        let svc = McpOAuthService::new(Arc::new(ValidTokenRepo), reqwest::Client::new());
-        let status = svc
-            .check_oauth_status(TEST_USER_ID, "https://example.com")
+    async fn expired_legacy_grants_and_failed_refresh_are_not_returned() {
+        let (service, repo, _db) = service().await;
+        for metadata in [
+            None,
+            Some(
+                r#"{"client_id":"registered-client","token_endpoint":"http://127.0.0.1:1/token","resource":"https://example.com/mcp"}"#,
+            ),
+        ] {
+            repo.upsert(UpsertOAuthTokenParams {
+                user_id: USER,
+                server_url: "https://example.com/mcp",
+                access_token: "expired-access",
+                refresh_token: Some("refresh"),
+                token_type: "bearer",
+                expires_at: Some(1),
+                client_metadata: metadata,
+            })
             .await
             .unwrap();
-        assert!(status.authenticated);
-    }
-
-    #[tokio::test]
-    async fn check_status_with_expired_token() {
-        let svc = McpOAuthService::new(Arc::new(ExpiredTokenRepo), reqwest::Client::new());
-        let status = svc
-            .check_oauth_status(TEST_USER_ID, "https://example.com")
-            .await
-            .unwrap();
-        assert!(!status.authenticated);
-    }
-
-    #[tokio::test]
-    async fn check_status_no_expiry_treated_as_valid() {
-        let svc = McpOAuthService::new(Arc::new(NoExpiryTokenRepo), reqwest::Client::new());
-        let status = svc
-            .check_oauth_status(TEST_USER_ID, "https://example.com")
-            .await
-            .unwrap();
-        assert!(status.authenticated);
-    }
-
-    #[tokio::test]
-    async fn logout_idempotent_for_nonexistent() {
-        let svc = McpOAuthService::new(Arc::new(IdempotentDeleteRepo), reqwest::Client::new());
-        svc.logout(TEST_USER_ID, "https://nonexistent.example.com")
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn get_authenticated_servers_empty() {
-        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new());
-        let urls = svc.get_authenticated_servers(TEST_USER_ID).await.unwrap();
-        assert!(urls.is_empty());
-    }
-
-    #[tokio::test]
-    async fn get_authenticated_servers_returns_urls() {
-        let svc = McpOAuthService::new(Arc::new(ValidTokenRepo), reqwest::Client::new());
-        let urls = svc.get_authenticated_servers(TEST_USER_ID).await.unwrap();
-        assert_eq!(urls, vec!["https://example.com"]);
-    }
-
-    #[tokio::test]
-    async fn get_token_returns_none_when_no_token() {
-        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new());
-        let token = svc.get_token(TEST_USER_ID, "https://example.com").await.unwrap();
-        assert!(token.is_none());
-    }
-
-    #[tokio::test]
-    async fn get_token_returns_access_token() {
-        let svc = McpOAuthService::new(Arc::new(ValidTokenRepo), reqwest::Client::new());
-        let token = svc.get_token(TEST_USER_ID, "https://example.com").await.unwrap();
-        assert_eq!(token.as_deref(), Some("valid_access_token"));
-    }
-
-    #[tokio::test]
-    async fn get_token_returns_expired_when_no_refresh() {
-        let svc = McpOAuthService::new(Arc::new(ExpiredTokenRepo), reqwest::Client::new());
-        // Expired token with no refresh_token: returns the expired token as-is.
-        let token = svc.get_token(TEST_USER_ID, "https://example.com").await.unwrap();
-        assert_eq!(token.as_deref(), Some("expired_token"));
+            assert!(
+                service
+                    .get_token(USER, "https://example.com/mcp")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !service
+                    .check_oauth_status(USER, "https://example.com/mcp")
+                    .await
+                    .unwrap()
+                    .authenticated
+            );
+        }
     }
 }

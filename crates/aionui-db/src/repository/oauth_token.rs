@@ -31,5 +31,7 @@ pub struct UpsertOAuthTokenParams<'a> {
     pub access_token: &'a str,
     pub refresh_token: Option<&'a str>,
     pub token_type: &'a str,
+    /// Serialized public client ID, token endpoint, and resource context; never secrets.
+    pub client_metadata: Option<&'a str>,
     pub expires_at: Option<aionui_common::TimestampMs>,
 }

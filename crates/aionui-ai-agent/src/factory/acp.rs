@@ -132,6 +132,7 @@ pub(super) async fn build(
                 session_snapshot: build_context.session_snapshot.as_ref(),
                 backend_session_id: build_context.session_id.clone(),
                 mcp_server_repo: deps.mcp_server_repo.as_ref(),
+                mcp_access_token_provider: deps.mcp_access_token_provider.as_deref(),
                 // The AIONUI_* conversation runtime context the legacy path
                 // injects via apply_acp_launch_policy — forwarded into
                 // SessionConfig.spawn_env so direct-CLI spawns get it too.
@@ -262,6 +263,26 @@ pub(super) async fn build(
                     "session_mcp: failed to convert session snapshot; skipping"
                 );
             }
+        }
+    }
+
+    for server in &mut session_mcp_servers {
+        let (url, headers) = match server {
+            McpServer::Http(server) => (&server.url, &mut server.headers),
+            McpServer::Sse(server) => (&server.url, &mut server.headers),
+            _ => continue,
+        };
+        if headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("authorization"))
+        {
+            continue;
+        }
+        if let Some(authorization) =
+            crate::mcp_resolve::oauth_authorization_header(deps.mcp_access_token_provider.as_deref(), &ctx.user_id, url)
+                .await
+        {
+            headers.push(HttpHeader::new("Authorization", authorization));
         }
     }
 

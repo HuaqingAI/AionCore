@@ -32,7 +32,7 @@ impl From<McpError> for ApiError {
             McpError::AgentNotInstalled(msg) => ApiError::BadRequest(msg),
             McpError::AgentOperationFailed(msg) => ApiError::Internal(msg),
             McpError::ConnectionFailed(msg) => ApiError::BadGateway(msg),
-            McpError::OAuth(msg) => ApiError::Internal(format!("OAuth error: {msg}")),
+            McpError::OAuth(msg) => ApiError::coded(StatusCode::BAD_GATEWAY, "MCP_OAUTH_FAILED", msg, None),
             McpError::Database(db_err) => ApiError::Internal(db_err.to_string()),
             McpError::Json(e) => ApiError::Internal(format!("JSON error: {e}")),
         }
@@ -199,7 +199,18 @@ async fn test_connection(
     body: Result<Json<TestMcpConnectionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(ApiError::from)?;
-    let transport = McpServerTransport::from(req.transport);
+    let mut transport = McpServerTransport::from(req.transport);
+    if let McpServerTransport::Http { url, headers } | McpServerTransport::Sse { url, headers } = &mut transport
+        && !headers.keys().any(|name| name.eq_ignore_ascii_case("authorization"))
+        && let Some(token) = state
+            .oauth_service
+            .get_token(&user.id, url)
+            .await
+            .map_err(ApiError::from)?
+    {
+        // Use the current user's token only for this request, never the saved MCP configuration.
+        headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+    }
     let result = state
         .connection_test_service
         .test_connection_with_runtime_scope(
@@ -383,9 +394,11 @@ mod error_mapping_tests {
     }
 
     #[test]
-    fn oauth_maps_to_internal() {
+    fn oauth_failure_preserves_a_safe_diagnostic_code_and_message() {
         let err = ApiError::from(McpError::OAuth("discovery failed".into()));
-        assert!(matches!(err, ApiError::Internal(_)));
+        assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
+        assert_eq!(err.error_code(), "MCP_OAUTH_FAILED");
+        assert_eq!(err.public_message(), "discovery failed");
     }
 
     #[test]
@@ -393,5 +406,157 @@ mod error_mapping_tests {
         let json_err = serde_json::from_str::<serde_json::Value>("invalid").unwrap_err();
         let err = ApiError::from(McpError::Json(json_err));
         assert!(matches!(err, ApiError::Internal(_)));
+    }
+}
+
+#[cfg(test)]
+mod connection_oauth_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use aionui_api_types::{CreateMcpServerRequest, McpTransport};
+    use aionui_db::{
+        IOAuthTokenRepository, SqliteMcpServerRepository, SqliteOAuthTokenRepository, UpsertOAuthTokenParams,
+    };
+    use aionui_realtime::BroadcastEventBus;
+    use axum::body::to_bytes;
+    use axum::http::HeaderMap;
+    use serde_json::{Value, json};
+    use tokio::sync::Mutex;
+
+    use super::*;
+
+    async fn authenticated_mcp(
+        State(received): State<Arc<Mutex<Vec<Option<String>>>>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let authorization = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        received.lock().await.push(authorization.clone());
+        if authorization.is_none() {
+            return (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response();
+        }
+        match body["method"].as_str() {
+            Some("initialize") => Json(json!({
+                "jsonrpc": "2.0", "id": body["id"],
+                "result": {"protocolVersion": "2024-11-05", "capabilities": {},
+                    "serverInfo": {"name": "oauth-test", "version": "1.0"}}
+            }))
+            .into_response(),
+            Some("tools/list") => Json(json!({
+                "jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}
+            }))
+            .into_response(),
+            _ => StatusCode::ACCEPTED.into_response(),
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_test_uses_only_current_user_token_without_persisting_or_overriding_headers() {
+        let received = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/mcp", post(authenticated_mcp))
+            .with_state(received.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let db = aionui_db::init_database_memory().await.unwrap();
+        let repo = Arc::new(SqliteMcpServerRepository::new(db.pool().clone()));
+        let token_repo = Arc::new(SqliteOAuthTokenRepository::new(db.pool().clone()));
+        token_repo
+            .upsert(UpsertOAuthTokenParams {
+                user_id: "system_default_user",
+                server_url: &url,
+                access_token: "stored-user-token",
+                refresh_token: None,
+                token_type: "bearer",
+                client_metadata: None,
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let state = McpRouterState {
+            config_service: McpConfigService::new(repo.clone()),
+            sync_service: McpSyncService::new(repo, Vec::new()),
+            connection_test_service: McpConnectionTestService::new(
+                reqwest::Client::new(),
+                Arc::new(BroadcastEventBus::new(16)),
+            ),
+            oauth_service: McpOAuthService::new(token_repo, reqwest::Client::new()),
+        };
+        let saved = state
+            .config_service
+            .add_server(
+                "system_default_user",
+                CreateMcpServerRequest {
+                    name: "oauth-test".to_string(),
+                    description: None,
+                    transport: McpTransport::Http {
+                        url: url.clone(),
+                        headers: HashMap::new(),
+                    },
+                    original_json: Some("original MCP configuration".to_string()),
+                    builtin: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        for (user_id, explicit, expected) in [
+            ("system_default_user", None, Some("Bearer stored-user-token")),
+            ("different-user", None, None),
+            (
+                "system_default_user",
+                Some("Apikey explicit-key"),
+                Some("Apikey explicit-key"),
+            ),
+        ] {
+            received.lock().await.clear();
+            let headers = explicit
+                .map(|value| HashMap::from([("aUtHoRiZaTiOn".to_string(), value.to_string())]))
+                .unwrap_or_default();
+            let user = CurrentUser {
+                id: user_id.to_string(),
+                ..CurrentUser::local_default()
+            };
+            let response = test_connection(
+                State(state.clone()),
+                Extension(user),
+                Ok(Json(TestMcpConnectionRequest {
+                    id: (user_id == "system_default_user").then(|| saved.id.clone()),
+                    name: "oauth-test".to_string(),
+                    transport: McpTransport::Http {
+                        url: url.clone(),
+                        headers,
+                    },
+                    runtime_scope_id: None,
+                })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result["data"]["success"], expected.is_some(), "user={user_id}");
+            let received = received.lock().await;
+            assert_eq!(received.len(), if expected.is_some() { 3 } else { 1 });
+            assert!(received.iter().all(|value| value.as_deref() == expected));
+        }
+
+        let unchanged = state
+            .config_service
+            .get_server("system_default_user", &saved.id)
+            .await
+            .unwrap();
+        match unchanged.transport {
+            McpTransport::Http { headers, .. } => assert!(headers.is_empty()),
+            _ => panic!("expected HTTP transport"),
+        }
+        assert_eq!(unchanged.original_json, saved.original_json);
+        server.abort();
     }
 }

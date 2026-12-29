@@ -1518,6 +1518,7 @@ pub struct SessionBuildInputs<'a> {
     /// User-configured MCP server repository (feature ELECTRON-1JG). `None` on
     /// paths that never inject MCP (tests) ⇒ no injection.
     pub mcp_server_repo: Option<&'a Arc<dyn IMcpServerRepository>>,
+    pub mcp_access_token_provider: Option<&'a dyn crate::mcp_resolve::IMcpAccessTokenProvider>,
     /// The conversation runtime context env (`AIONUI_USER_ID` /
     /// `AIONUI_CONVERSATION_ID` / `AIONUI_HELPER_BIN` / `AIONUI_BASE_URL` /
     /// `AIONUI_RUNTIME_TOKEN`, filled by `apply_conversation_runtime_context`).
@@ -1742,6 +1743,7 @@ pub async fn build_antigravity_instance(
         session_snapshot,
         backend_session_id,
         mcp_server_repo,
+        mcp_access_token_provider,
         runtime_env,
         broadcaster,
         catalog_writeback,
@@ -1771,6 +1773,7 @@ pub async fn build_antigravity_instance(
         None => Vec::new(),
     };
     neutral.extend(config.session_mcp_servers.iter().cloned());
+    crate::mcp_resolve::inject_session_oauth_headers(mcp_access_token_provider, &user_id, &mut neutral).await;
     let mut mcp_servers: Vec<McpServerSpec> = neutral.iter().map(session_server_to_spec).collect();
     if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
         let mut coordination = vec![team_mcp_server_spec(cfg)];
@@ -1870,6 +1873,7 @@ pub async fn build_session_instance(
         session_snapshot,
         backend_session_id,
         mcp_server_repo,
+        mcp_access_token_provider,
         runtime_env,
         broadcaster,
         catalog_writeback,
@@ -1910,6 +1914,7 @@ pub async fn build_session_instance(
             .filter(|server| server.name != TEAM_MCP_SERVER_NAME)
             .cloned(),
     );
+    crate::mcp_resolve::inject_session_oauth_headers(mcp_access_token_provider, &user_id, &mut neutral).await;
     let mut mcp_servers: Vec<McpServerSpec> = neutral.iter().map(session_server_to_spec).collect();
     if let Some(cfg) = config.team_mcp_stdio_config.as_ref() {
         // Team-MCP is PREPENDED before the user's servers (clean-slate + legacy
@@ -2212,7 +2217,8 @@ fn assemble_spawn_env(
 /// `build_acp_final_input_dump_value`: returns `{ "input", "resolved_context" }`.
 /// `SessionConfig` has no `Serialize`, so fields are mapped by hand. Contents
 /// are RAW (dev-only, `--dump-prompts`): secrets in `spawn_env` / MCP env are
-/// not redacted, matching the existing acp dump.
+/// not redacted, matching the existing acp dump. MCP Authorization headers are
+/// redacted at the shared dump write boundary.
 fn build_session_cli_config_dump_value(backend: &str, cfg: &aionui_session::SessionConfig) -> serde_json::Value {
     use aionui_session::McpTransport;
     let mcp_servers: Vec<serde_json::Value> = cfg
@@ -5018,6 +5024,7 @@ mod build_mapping_tests {
                 session_snapshot: None,
                 backend_session_id: None,
                 mcp_server_repo: Some(&repo),
+                mcp_access_token_provider: None,
                 runtime_env: &[],
                 broadcaster,
                 catalog_writeback: None,
